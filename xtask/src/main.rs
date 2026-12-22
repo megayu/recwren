@@ -6,6 +6,7 @@ mod recording;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const EXE_SIZE_LIMIT: u64 = 1_536 * 1024;
@@ -95,10 +96,17 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["verify"] => verify(false),
         ["verify", "--real"] => verify(true),
+        // For machines without the repository: runs only the real layer against a copied exe.
+        ["verify", "--real", "--exe", exe] => {
+            let _ = EXE.set(PathBuf::from(exe));
+            let mut report = Report(Vec::new());
+            real_layer(&mut report);
+            report.finish()
+        }
         ["verify", "--plan"] => plan(),
         ["doctor"] => doctor(),
         _ => {
-            eprintln!("usage: cargo xtask verify [--real | --plan] | doctor");
+            eprintln!("usage: cargo xtask verify [--real [--exe PATH] | --plan] | doctor");
             ExitCode::from(2)
         }
     }
@@ -119,7 +127,12 @@ fn cargo(args: &[&str]) -> Status {
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).current_dir(root()).output().ok()?;
+    let mut command = Command::new(program);
+    // The repository is missing where only the real layer runs against a copied exe.
+    if root().is_dir() {
+        command.current_dir(root());
+    }
+    let out = command.args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -201,21 +214,8 @@ fn verify(real: bool) -> ExitCode {
     if real {
         if !built_ok {
             report.add("real layer", Status::NotRun("release build failed".into()));
-        } else if !interactive_desktop() {
-            report.add("real layer", Status::Skipped("no interactive desktop".into()));
         } else {
-            report.add("hotkeys", check_hotkeys());
-            report.add("idle", check_idle());
-            report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
-            report.add(
-                "window recording",
-                recording::check_window(&exe_path(), &temp_dir("window")),
-            );
-            report.add(
-                "region recording",
-                recording::check_region(&exe_path(), &temp_dir("region")),
-            );
-            report.add("overlay", recording::check_overlay(&exe_path(), &temp_dir("overlay")));
+            real_layer(&mut report);
         }
     } else {
         let status = match real_reason() {
@@ -225,6 +225,25 @@ fn verify(real: bool) -> ExitCode {
         report.add("real layer", status);
     }
     report.finish()
+}
+
+fn real_layer(report: &mut Report) {
+    if !interactive_desktop() {
+        report.add("real layer", Status::Skipped("no interactive desktop".into()));
+        return;
+    }
+    report.add("hotkeys", check_hotkeys());
+    report.add("idle", check_idle());
+    report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
+    report.add(
+        "window recording",
+        recording::check_window(&exe_path(), &temp_dir("window")),
+    );
+    report.add(
+        "region recording",
+        recording::check_region(&exe_path(), &temp_dir("region")),
+    );
+    report.add("overlay", recording::check_overlay(&exe_path(), &temp_dir("overlay")));
 }
 
 fn check_dependencies() -> Status {
@@ -258,8 +277,12 @@ fn check_dependencies() -> Status {
     Status::Passed("direct dependencies match the allowlist".into())
 }
 
+static EXE: OnceLock<PathBuf> = OnceLock::new();
+
 fn exe_path() -> PathBuf {
-    root().join("target/release/recwren.exe")
+    EXE.get()
+        .cloned()
+        .unwrap_or_else(|| root().join("target/release/recwren.exe"))
 }
 
 fn check_exe_size() -> Status {
@@ -296,7 +319,7 @@ fn interactive_desktop() -> bool {
 }
 
 fn temp_dir(case: &str) -> PathBuf {
-    let dir = root().join("target/verify").join(case);
+    let dir = exe_path().with_file_name("verify").join(case);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

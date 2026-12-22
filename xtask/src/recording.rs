@@ -115,7 +115,6 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         analysis.max_color_error,
         analysis.signals,
     );
-    let _ = std::fs::remove_file(&file);
     let mut failures = Vec::new();
     if analysis.size != size {
         failures.push(format!("size {:?} differs from the monitor {size:?}", analysis.size));
@@ -133,7 +132,10 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         failures.push("colour patches are off: wrong colour conversion".into());
     }
     if analysis.signals > 0 {
-        failures.push("the recording frame or start tip shows in the video".into());
+        failures.push(format!(
+            "the recording frame or start tip shows in the video, first at (frame, x, y, rgb) {:?}",
+            analysis.first_signal
+        ));
     }
     if dropped * 200 > frames + dropped {
         failures.push("more than 0.5% dropped frames (budget 15)".into());
@@ -142,9 +144,10 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         failures.push("peak private memory over 80 MB (budget 11)".into());
     }
     if failures.is_empty() {
+        let _ = std::fs::remove_file(&file);
         Status::Passed(detail)
     } else {
-        Status::Failed(format!("{}\n{detail}", failures.join("; ")))
+        Status::Failed(format!("{}\n{detail}\nkept {}", failures.join("; "), file.display()))
     }
 }
 
@@ -242,6 +245,9 @@ fn filetime(t: FILETIME) -> Duration {
     Duration::from_nanos(((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) * 100)
 }
 
+/// Frame index, position and colour of one pixel.
+type Sample = (u32, i32, i32, (u8, u8, u8));
+
 struct Analysis {
     size: (u32, u32),
     decoded: u32,
@@ -251,6 +257,8 @@ struct Analysis {
     max_color_error: i32,
     /// Frames showing the recording frame along the edges or the start tip in the middle.
     signals: u32,
+    /// Frame index, position and colour of the first pixel taken for a screen signal.
+    first_signal: Option<Sample>,
 }
 
 fn analyze(file: &Path) -> windows::core::Result<Analysis> {
@@ -262,7 +270,9 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
         backwards: 0,
         max_color_error: 0,
         signals: 0,
+        first_signal: None,
     };
+    let mut index = 0;
     let mut previous: Option<u32> = None;
     a.decoded = decode::frames(file, |f| {
         a.size = (f.width, f.height);
@@ -316,9 +326,11 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
                 .iter()
                 .any(|&(p, e)| (i32::from(p) - i32::from(e)).abs() > COLOR_TOLERANCE)
         };
-        if edges.chain(tip).any(|(x, y)| off(f.pixel(x, y))) {
+        if let Some((x, y)) = edges.chain(tip).find(|&(x, y)| off(f.pixel(x, y))) {
             a.signals += 1;
+            a.first_signal.get_or_insert((index, x, y, f.pixel(x, y)));
         }
+        index += 1;
     })?;
     Ok(a)
 }
