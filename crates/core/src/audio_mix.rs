@@ -9,7 +9,7 @@ pub const RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 /// A packet that starts this close to where its source's last packet ended is appended back to back,
 /// so clock jitter does not cause clicks.
-pub const JITTER_FRAMES: i64 = RATE as i64 / 50;
+pub const JITTER_FRAMES: i64 = RATE as i64 / 200;
 /// Sound further ahead than this is dropped; it bounds the buffer to one second.
 pub const MAX_AHEAD_FRAMES: u64 = RATE as u64;
 

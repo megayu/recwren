@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT, waveOutGetNumDevs};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
-use windows::core::PCWSTR;
 
 use crate::Status;
 use crate::decode;
@@ -44,34 +44,27 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     }
     let pattern = Pattern::show(monitor);
     std::thread::sleep(Duration::from_millis(500));
-    let tone = tone();
     let done = AtomicBool::new(false);
-    let run = std::thread::scope(|s| {
-        s.spawn(|| {
+    let (run, pulses) = std::thread::scope(|s| {
+        let pulses = s.spawn(|| -> Result<(), String> {
+            let speaker = Speaker::open().map_err(|e| format!("cannot play a tone: {e}"))?;
             std::thread::sleep(Duration::from_secs(2));
             while !done.load(Ordering::Acquire) {
-                unsafe {
-                    let _ = PlaySoundW(
-                        PCWSTR(tone.as_ptr().cast()),
-                        None,
-                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-                    );
-                }
+                let wait = speaker.beep().map_err(|e| format!("cannot play a tone: {e}"))?;
+                std::thread::sleep(wait);
                 pattern.flash(true);
                 std::thread::sleep(LIT);
                 pattern.flash(false);
-                std::thread::sleep(EVERY - LIT);
+                std::thread::sleep(EVERY - LIT - wait);
             }
+            Ok(())
         });
         let run = recording::record(exe, &config, dir, "desktop", SECONDS);
         done.store(true, Ordering::Release);
-        run
+        (run, pulses.join().unwrap_or(Ok(())))
     });
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
-    }
     drop(pattern);
-    let run = match run {
+    let run = match run.and_then(|run| pulses.map(|()| run)) {
         Ok(run) => run,
         Err(e) => return Status::Failed(e),
     };
@@ -131,10 +124,12 @@ fn measure(file: &Path) -> Result<(bool, String), String> {
     let first = offsets.first().copied().unwrap_or(0.0);
     let last = offsets.last().copied().unwrap_or(0.0);
     let detail = format!(
-        "{} flashes, {} tones, {} paired; audio minus video: first {first:.0} ms, last {last:.0} ms, mean {mean:.0} ms, worst {worst:.0} ms (limit {LIMIT_MS:.0})",
+        "{} flashes, {} tones, {} paired; audio minus video: first {first:.0} ms, last {last:.0} ms, mean {mean:.0} ms, worst {worst:.0} ms (limit {LIMIT_MS:.0})
+all: {:?}",
         flashes.len(),
         tones.len(),
         offsets.len(),
+        offsets.iter().map(|d| d.round() as i32).collect::<Vec<_>>(),
     );
     let mut failures = Vec::new();
     if flashes.len() < expected {
@@ -153,28 +148,55 @@ fn measure(file: &Path) -> Result<(bool, String), String> {
     }
 }
 
-/// An 80 ms 1 kHz tone as a WAV file in memory.
-fn tone() -> Vec<u8> {
-    const RATE: u32 = 48_000;
-    let data: Vec<u8> = (0..RATE * 80 / 1000)
-        .flat_map(|i| {
-            let phase = f64::from(i) * 1000.0 * std::f64::consts::TAU / f64::from(RATE);
-            ((phase.sin() * 16_000.0) as i16).to_le_bytes()
-        })
-        .collect();
-    let mut wav = Vec::with_capacity(44 + data.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&data);
-    wav
+const RATE: u32 = 48_000;
+const TONE_FRAMES: u32 = RATE * 80 / 1000;
+
+/// A shared-mode stream on the default output whose queue length tells when a tone reaches the mix.
+struct Speaker {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+}
+
+impl Speaker {
+    fn open() -> windows::core::Result<Speaker> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: 3,
+                nChannels: 2,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            let render: IAudioRenderClient = client.GetService()?;
+            client.Start()?;
+            Ok(Speaker { client, render })
+        }
+    }
+
+    /// Queues an 80 ms 1 kHz tone and returns how long until the audio engine mixes it.
+    fn beep(&self) -> windows::core::Result<Duration> {
+        unsafe {
+            let queued = self.client.GetCurrentPadding()?;
+            let frames = TONE_FRAMES.min(self.client.GetBufferSize()? - queued);
+            let data = self.render.GetBuffer(frames)?.cast::<f32>();
+            for i in 0..frames as usize {
+                let phase = i as f64 * 1000.0 * std::f64::consts::TAU / f64::from(RATE);
+                let value = (phase.sin() * 0.5) as f32;
+                *data.add(2 * i) = value;
+                *data.add(2 * i + 1) = value;
+            }
+            self.render.ReleaseBuffer(frames, 0)?;
+            Ok(Duration::from_nanos(
+                u64::from(queued) * 1_000_000_000 / u64::from(RATE),
+            ))
+        }
+    }
 }
