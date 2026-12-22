@@ -73,12 +73,14 @@ impl Run {
     }
 }
 
-pub fn check(exe: &Path, dir: &Path) -> Status {
+/// Budgets 11, 15, 20 and 21 on the primary monitor. `small` scales it down to 1080p, so the barcode
+/// is read at scaled positions.
+pub fn check(exe: &Path, dir: &Path, quality: &str) -> Status {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let monitor = primary_monitor();
-    let config = match write_config(dir) {
+    let config = match write_config(dir, quality) {
         Ok(c) => c,
         Err(e) => return Status::Failed(e),
     };
@@ -98,11 +100,20 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         return Status::Failed(run.json);
     }
     let file = PathBuf::from(unescape(field("file").trim_matches('"')));
+    let monitor_size = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+    let scale = if quality == "small" {
+        f64::min(
+            1.0,
+            f64::min(1920.0 / f64::from(monitor_size.0), 1080.0 / f64::from(monitor_size.1)),
+        )
+    } else {
+        1.0
+    };
     let size = (
-        (monitor.right - monitor.left) as u32,
-        (monitor.bottom - monitor.top) as u32,
+        (f64::from(monitor_size.0) * scale) as u32 & !1,
+        (f64::from(monitor_size.1) * scale) as u32 & !1,
     );
-    let analysis = match analyze(&file) {
+    let analysis = match analyze(&file, scale) {
         Ok(a) => a,
         Err(e) => return Status::Failed(format!("decode failed: {e}")),
     };
@@ -139,7 +150,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     );
     let mut failures = Vec::new();
     if analysis.size != size {
-        failures.push(format!("size {:?} differs from the monitor {size:?}", analysis.size));
+        failures.push(format!("size {:?} differs from the expected {size:?}", analysis.size));
     }
     if u64::from(analysis.decoded) != frames {
         failures.push("decoded frame count differs from the reported one".into());
@@ -188,13 +199,14 @@ pub(crate) fn primary_monitor() -> RECT {
     }
 }
 
-fn write_config(dir: &Path) -> Result<PathBuf, String> {
+fn write_config(dir: &Path, quality: &str) -> Result<PathBuf, String> {
     let config = dir.join("recwren.ini");
     let ini = format!(
         "[capture]
 desktop_taskbar=1
 
 [output]
+quality={quality}
 fps={FPS}
 dir={}
 ",
@@ -290,7 +302,9 @@ struct Analysis {
     first_signal: Option<Sample>,
 }
 
-fn analyze(file: &Path) -> windows::core::Result<Analysis> {
+/// `scale` maps pattern positions in monitor pixels to video pixels.
+fn analyze(file: &Path, scale: f64) -> windows::core::Result<Analysis> {
+    let at = |(x, y): (i32, i32)| ((f64::from(x) * scale) as i32, (f64::from(y) * scale) as i32);
     let mut a = Analysis {
         size: (0, 0),
         decoded: 0,
@@ -308,7 +322,7 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
         let mut value = 0;
         let mut readable = true;
         for bit in 0..BITS {
-            let (x, y) = pattern::bit_center(bit);
+            let (x, y) = at(pattern::bit_center(bit));
             let (r, g, b) = f.pixel(x, y);
             let level = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
             if level > 190 {
@@ -329,7 +343,7 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
             a.unreadable += 1;
         }
         for (i, &(r, g, b)) in PATCHES.iter().enumerate() {
-            let (x, y) = pattern::patch_center(i);
+            let (x, y) = at(pattern::patch_center(i));
             let (pr, pg, pb) = f.pixel(x, y);
             let error = [(pr, r), (pg, g), (pb, b)]
                 .iter()
@@ -388,7 +402,7 @@ pub fn check_window(exe: &Path, dir: &Path) -> Status {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let config = match write_config(dir) {
+    let config = match write_config(dir, "balanced") {
         Ok(c) => c,
         Err(e) => return Status::Failed(e),
     };
@@ -533,7 +547,7 @@ pub fn check_region(exe: &Path, dir: &Path) -> Status {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let monitor = primary_monitor();
-    let config = match write_config(dir) {
+    let config = match write_config(dir, "balanced") {
         Ok(c) => c,
         Err(e) => return Status::Failed(e),
     };
@@ -603,7 +617,7 @@ fn region_video(json: &str) -> Result<String, String> {
         return Err(json.to_string());
     }
     let file = PathBuf::from(unescape(field("file").trim_matches('"')));
-    let analysis = analyze(&file).map_err(|e| format!("decode failed: {e}"));
+    let analysis = analyze(&file, 1.0).map_err(|e| format!("decode failed: {e}"));
     let _ = std::fs::remove_file(&file);
     let a = analysis?;
     let detail = format!(
@@ -683,7 +697,7 @@ pub fn check_overlay(exe: &Path, dir: &Path) -> Status {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let monitor = primary_monitor();
-    let config = match write_config(dir) {
+    let config = match write_config(dir, "balanced") {
         Ok(c) => c,
         Err(e) => return Status::Failed(e),
     };

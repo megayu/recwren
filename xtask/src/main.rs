@@ -255,7 +255,14 @@ fn real_layer(report: &mut Report, long: bool) {
     report.add("hotkeys", check_hotkeys());
     report.add("idle", check_idle());
     report.add("region hotkey", tray::check_picker(&exe_path(), &temp_dir("picker")));
-    report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
+    report.add(
+        "recording",
+        recording::check(&exe_path(), &temp_dir("recording"), "balanced"),
+    );
+    report.add(
+        "small recording",
+        recording::check(&exe_path(), &temp_dir("small"), "small"),
+    );
     report.add(
         "window recording",
         recording::check_window(&exe_path(), &temp_dir("window")),
