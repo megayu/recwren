@@ -289,20 +289,20 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     looped
 }
 
-/// Follows the target for this frame: switches monitors and updates the crop. Returns None when the
-/// recorded window was closed, otherwise whether the frame is blank.
-fn follow(
-    request: &Request,
-    gpu: &Gpu,
-    source: &mut Source,
-    slots: &mut [Slot],
-    size: Size,
-    placement: &mut Option<Placement>,
-) -> Result<Option<bool>, String> {
-    *placement = None;
+/// The target in this frame.
+enum Frame {
+    /// The recorded window was closed.
+    Closed,
+    /// None of the target is visible, so the frame is blank.
+    Blank,
+    Shown(Placement),
+}
+
+/// Follows the target for this frame: switches monitors and updates the crop.
+fn follow(request: &Request, gpu: &Gpu, source: &mut Source, slots: &mut [Slot], size: Size) -> Result<Frame, String> {
     let (bounds, monitor) = match view(request) {
-        View::Closed => return Ok(None),
-        View::Blank => return Ok(Some(true)),
+        View::Closed => return Ok(Frame::Closed),
+        View::Blank => return Ok(Frame::Blank),
         View::Show { bounds, monitor } => (bounds, monitor),
     };
     if monitor.handle != source.monitor.handle {
@@ -315,18 +315,17 @@ fn follow(
                 .map_err(fail("video buffers"))?;
         }
     }
-    Ok(Some(match source.place(bounds, size) {
+    Ok(match source.place(bounds, size) {
         Some((crop, dest)) => {
             source.converter.set_rects(crop, dest);
-            *placement = Some(Placement {
+            Frame::Shown(Placement {
                 monitor: source.monitor.rect,
                 crop,
                 dest,
-            });
-            false
+            })
         }
-        None => true,
-    }))
+        None => Frame::Blank,
+    })
 }
 
 /// Where this frame's picture comes from and lands, to place clicks in the frame.
@@ -413,7 +412,6 @@ fn encode_loop(
     let mut preparing = wants_overlay.then(|| std::thread::spawn(overlay::prepare));
     let mut last_disk_check = start;
     let mut tick = 0;
-    let mut placement = None;
     let mut overlay = None;
     let mut signals: Option<Signals> = None;
     loop {
@@ -428,10 +426,15 @@ fn encode_loop(
             out.dropped += due - tick;
             tick = due;
         }
-        let Some(blank) = follow(request, gpu, source, slots, size, &mut placement)? else {
-            out.end = End::WindowClosed;
-            return Ok(());
+        let placement = match follow(request, gpu, source, slots, size)? {
+            Frame::Closed => {
+                out.end = End::WindowClosed;
+                return Ok(());
+            }
+            Frame::Blank => None,
+            Frame::Shown(placement) => Some(placement),
         };
+        let blank = placement.is_none();
         match (&mut signals, placement) {
             (Some(signals), placement) => signals.follow(placement.map(Placement::area)),
             (None, Some(placement)) => {
