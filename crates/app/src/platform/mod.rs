@@ -13,6 +13,7 @@ mod overlay;
 pub mod record_cli;
 mod recorder;
 mod region_picker;
+mod settings_window;
 mod signals;
 mod single_instance;
 mod toast;
@@ -90,19 +91,27 @@ fn request_for(
         system_audio: settings.system_audio,
         microphone: settings.microphone,
         requested_at,
-        overlay: overlay::Options {
-            keys: settings.keys_enabled,
-            clicks: settings.click_ripple,
-            anchor: settings.keys_anchor,
-            margin_pct: settings.keys_margin_pct,
-            size: settings.keys_size,
-            theme: settings.keys_theme,
-            max: settings.keys_max,
-            linger_ms: settings.keys_linger_ms,
-            hotkeys: settings.hotkeys.to_vec(),
-            minimized_text: lang.pick("窗口已最小化", "Window minimized").to_string(),
-        },
+        overlay: overlay_options(settings, lang),
     })
+}
+
+/// The overlay as the settings ask for; shared by recordings and the settings preview.
+fn overlay_options(settings: &Settings, lang: Lang) -> overlay::Options {
+    overlay::Options {
+        keys: settings.keys_enabled,
+        clicks: settings.click_ripple,
+        anchor: settings.keys_anchor,
+        margin_pct: settings.keys_margin_pct,
+        size: settings.keys_size,
+        theme: settings.keys_theme,
+        bg: settings.keys_bg,
+        fg: settings.keys_fg,
+        opacity: settings.keys_opacity,
+        max: settings.keys_max,
+        linger_ms: settings.keys_linger_ms,
+        hotkeys: settings.hotkeys.to_vec(),
+        minimized_text: lang.pick("窗口已最小化", "Window minimized").to_string(),
+    }
 }
 
 /// Shows the region picker on the monitor under the cursor and remembers the choice in `settings` and
@@ -119,6 +128,6 @@ fn pick_region(settings: &mut Settings, config_file: Option<&str>, lang: Lang) -
         rect,
     }
     .to_ini();
-    config::save_value(config_file, "state", "last_region", &settings.last_region);
+    config::save(config_file, settings);
     Some(rect.offset(monitor.rect.left, monitor.rect.top))
 }

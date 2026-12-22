@@ -14,3 +14,4 @@ pub mod overlay_layout;
 pub mod recorder_state;
 pub mod region;
 pub mod settings;
+pub mod update;

@@ -79,6 +79,12 @@ pub enum ParseError {
 }
 
 impl Hotkey {
+    /// The hotkey for a key press with `mods` held, or None without Ctrl, Alt or Win, for a lone modifier or
+    /// an unsupported key.
+    pub fn from_keys(mods: u8, vk: u16) -> Option<Hotkey> {
+        (mods & (CTRL | ALT | WIN) != 0 && key_name(vk).is_some()).then_some(Hotkey { mods, vk })
+    }
+
     pub fn parse(text: &str) -> Result<Hotkey, ParseError> {
         if text.trim().is_empty() {
             return Err(ParseError::Empty);

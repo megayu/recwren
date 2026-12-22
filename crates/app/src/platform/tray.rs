@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use recwren_core::cli::exit;
 use recwren_core::geometry::Rect;
-use recwren_core::hotkey::Action;
+use recwren_core::hotkey::{Action, Hotkey};
 use recwren_core::lang::Lang;
 use recwren_core::recorder_state::{self, Command, Effect, Mode};
 use recwren_core::settings::Settings;
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::recorder::{self, End, Outcome, Recording};
+use super::settings_window::{self, Banner};
 use super::{config, hotkey, icon, output, pick_region, region_picker, request_for, single_instance, toast};
 
 const WM_TRAY: u32 = WM_APP + 2;
@@ -32,7 +33,10 @@ const TIMER_ELAPSED: usize = 1;
 
 struct State {
     lang: Lang,
-    include_taskbar: bool,
+    window: HWND,
+    /// Which of the three hotkeys are registered.
+    hotkeys_ok: [bool; 3],
+    banner: Banner,
     icon: HICON,
     taskbar_created: u32,
     settings: Settings,
@@ -69,10 +73,17 @@ pub fn run(config_file: Option<&str>) -> i32 {
         if RegisterClassW(&class) == 0 {
             return exit::FAILURE;
         }
-        let settings = config::load(config_file);
+        let loaded = config::load(config_file);
+        let settings = loaded.settings;
         STATE.set(Some(State {
             lang: Lang::from_langid(GetUserDefaultUILanguage()),
-            include_taskbar: settings.desktop_taskbar,
+            window: HWND::default(),
+            hotkeys_ok: [false; 3],
+            banner: if loaded.newer_version {
+                Banner::Newer
+            } else {
+                Banner::None
+            },
             icon: icon::tray_icon(false).unwrap_or_default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             settings,
@@ -101,11 +112,16 @@ pub fn run(config_file: Option<&str>) -> i32 {
             return exit::FAILURE;
         };
         add_tray_icon(window);
-        for (i, action) in Action::ALL.iter().enumerate() {
-            hotkey::register(Some(window), i as i32 + 1, action.default_hotkey());
+        state(|s| s.window = window);
+        register_hotkeys(window);
+        if loaded.missing {
+            show_settings(window);
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            if settings_window::translate(&message) {
+                continue;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -195,7 +211,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
 }
 
 unsafe fn show_menu(window: HWND) {
-    let Some((lang, taskbar)) = state(|s| (s.lang, s.include_taskbar)) else {
+    let Some((lang, taskbar)) = state(|s| (s.lang, s.settings.desktop_taskbar)) else {
         return;
     };
     unsafe {
@@ -233,7 +249,8 @@ unsafe fn show_menu(window: HWND) {
         let _ = DestroyMenu(menu);
         match command.0 as usize {
             IDM_TASKBAR => {
-                state(|s| s.include_taskbar = !s.include_taskbar);
+                update(|s| s.desktop_taskbar = !s.desktop_taskbar);
+                settings_window::refresh();
             }
             IDM_OPEN_FOLDER => open_video_folder(),
             IDM_SETTINGS => show_settings(window),
@@ -262,20 +279,83 @@ fn open_video_folder() {
     }
 }
 
-unsafe fn show_settings(window: HWND) {
-    let lang = state(|s| s.lang).unwrap_or(Lang::En);
-    let text = lang.pick(
-        "设置窗口将在后续阶段实现。",
-        "The settings window is not implemented yet.",
-    );
-    unsafe {
-        MessageBoxW(
-            Some(window),
-            &HSTRING::from(text),
-            w!("Recwren"),
-            MB_OK | MB_ICONINFORMATION,
-        );
+unsafe fn show_settings(_window: HWND) {
+    // Saving tells whether the INI can be written; the first run also creates it.
+    save();
+    settings_window::open();
+}
+
+/// Writes the INI and returns why it could not be written.
+fn save() -> Banner {
+    let Some((config_file, settings, banner)) = state(|s| (s.config_file.clone(), s.settings.clone(), s.banner)) else {
+        return Banner::None;
+    };
+    if banner == Banner::Newer {
+        return banner;
     }
+    let banner = if config::save(config_file.as_deref(), &settings) {
+        Banner::None
+    } else {
+        Banner::ReadOnly
+    };
+    state(|s| s.banner = banner);
+    banner
+}
+
+pub fn settings() -> Settings {
+    state(|s| s.settings.clone()).unwrap_or_default()
+}
+
+pub fn lang() -> Lang {
+    state(|s| s.lang).unwrap_or(Lang::En)
+}
+
+pub fn banner() -> Banner {
+    state(|s| s.banner).unwrap_or(Banner::None)
+}
+
+/// Changes the settings for the next recording and saves them.
+pub fn update(f: impl FnOnce(&mut Settings)) -> Banner {
+    state(|s| f(&mut s.settings));
+    save()
+}
+
+pub fn hotkeys_ok() -> [bool; 3] {
+    state(|s| s.hotkeys_ok).unwrap_or_default()
+}
+
+/// While a hotkey box has focus, the keys must reach it instead of starting a recording.
+pub fn pause_hotkeys(paused: bool) {
+    let Some(window) = state(|s| s.window) else { return };
+    if paused {
+        for i in 0..Action::ALL.len() {
+            hotkey::unregister(Some(window), i as i32 + 1);
+        }
+    } else {
+        register_hotkeys(window);
+    }
+}
+
+fn register_hotkeys(window: HWND) {
+    let Some(hotkeys) = state(|s| s.settings.hotkeys) else {
+        return;
+    };
+    let mut ok = [false; 3];
+    for (i, hotkey) in hotkeys.iter().enumerate() {
+        hotkey::unregister(Some(window), i as i32 + 1);
+        ok[i] = hotkey::register(Some(window), i as i32 + 1, *hotkey);
+    }
+    state(|s| s.hotkeys_ok = ok);
+}
+
+/// Whether no other program holds `hotkey`; Recwren's own hotkeys must be paused first.
+pub fn hotkey_free(hotkey: Hotkey) -> bool {
+    const PROBE: i32 = 100;
+    let free = hotkey::register(None, PROBE, hotkey);
+    if free {
+        hotkey::unregister(None, PROBE);
+    }
+    free
 }
 
 unsafe fn on_hotkey(window: HWND, id: usize, at: Instant) {
@@ -336,8 +416,16 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
 }
 
 unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
-    let Some(request) = state(|s| request_for(mode, &s.settings, s.include_taskbar, s.lang, at, s.region.take()))
-    else {
+    let Some(request) = state(|s| {
+        request_for(
+            mode,
+            &s.settings,
+            s.settings.desktop_taskbar,
+            s.lang,
+            at,
+            s.region.take(),
+        )
+    }) else {
         return;
     };
     let request = match request {
@@ -431,6 +519,7 @@ unsafe fn set_icon(window: HWND, recording: bool) {
 
 unsafe fn quit(window: HWND) {
     unsafe {
+        settings_window::close();
         let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(window));
         for i in 0..Action::ALL.len() {
             hotkey::unregister(Some(window), i as i32 + 1);

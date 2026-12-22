@@ -30,6 +30,28 @@ const ANCHORS: [(&str, Anchor); 9] = [
     ("bottom-right", Anchor::BottomRight),
 ];
 
+impl Anchor {
+    /// In reading order, the order of the position grid.
+    pub const ALL: [Anchor; 9] = [
+        Anchor::TopLeft,
+        Anchor::TopCenter,
+        Anchor::TopRight,
+        Anchor::MiddleLeft,
+        Anchor::Center,
+        Anchor::MiddleRight,
+        Anchor::BottomLeft,
+        Anchor::BottomCenter,
+        Anchor::BottomRight,
+    ];
+
+    pub fn name(self) -> &'static str {
+        ANCHORS
+            .iter()
+            .find(|(_, a)| *a == self)
+            .map_or("bottom-center", |(n, _)| n)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySize {
     Small,
@@ -42,7 +64,11 @@ pub enum Theme {
     Dark,
     Light,
     Yellow,
+    /// `keys_bg`, `keys_fg` and `keys_opacity`.
+    Custom,
 }
+
+pub const OPACITY_RANGE: (u32, u32) = (30, 100);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -56,6 +82,10 @@ pub struct Settings {
     pub keys_margin_pct: u32,
     pub keys_size: KeySize,
     pub keys_theme: Theme,
+    /// 0xRRGGBB colours and opacity in percent for the custom theme.
+    pub keys_bg: u32,
+    pub keys_fg: u32,
+    pub keys_opacity: u32,
     pub keys_max: u32,
     pub keys_linger_ms: u32,
     pub click_ripple: bool,
@@ -78,6 +108,9 @@ impl Default for Settings {
             keys_margin_pct: 6,
             keys_size: KeySize::Medium,
             keys_theme: Theme::Dark,
+            keys_bg: 0x2B2B2B,
+            keys_fg: 0xFFFFFF,
+            keys_opacity: 80,
             keys_max: 8,
             keys_linger_ms: 2000,
             click_ripple: true,
@@ -156,9 +189,13 @@ pub fn parse(text: &str) -> Loaded {
                     "dark" => Theme::Dark,
                     "light" => Theme::Light,
                     "yellow" => Theme::Yellow,
+                    "custom" => Theme::Custom,
                     _ => s.keys_theme,
                 }
             }
+            ("keys", "bg") => s.keys_bg = color(value).unwrap_or(s.keys_bg),
+            ("keys", "fg") => s.keys_fg = color(value).unwrap_or(s.keys_fg),
+            ("keys", "opacity") => s.keys_opacity = number(s.keys_opacity, OPACITY_RANGE.0, OPACITY_RANGE.1),
             ("keys", "max") => s.keys_max = number(s.keys_max, 1, 20),
             ("keys", "linger_ms") => s.keys_linger_ms = number(s.keys_linger_ms, 500, 10_000),
             ("mouse", "click_ripple") => s.click_ripple = flag(s.click_ripple),
@@ -180,6 +217,64 @@ pub fn parse(text: &str) -> Loaded {
         settings: s,
         newer_version,
     }
+}
+
+fn color(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Every persisted value as `(section, key, value)`, in INI v1 order.
+pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
+    let flag = |b: bool| if b { "1" } else { "0" }.to_string();
+    let mut out = vec![("meta", "version", VERSION.to_string())];
+    for (action, hotkey) in Action::ALL.iter().zip(&s.hotkeys) {
+        out.push(("hotkeys", action.name(), hotkey.to_string()));
+    }
+    let size = match s.keys_size {
+        KeySize::Small => "s",
+        KeySize::Medium => "m",
+        KeySize::Large => "l",
+    };
+    let theme = match s.keys_theme {
+        Theme::Dark => "dark",
+        Theme::Light => "light",
+        Theme::Yellow => "yellow",
+        Theme::Custom => "custom",
+    };
+    let quality = match s.quality {
+        Quality::Clear => "clear",
+        Quality::Balanced => "balanced",
+        Quality::Small => "small",
+    };
+    out.extend([
+        ("capture", "desktop_taskbar", flag(s.desktop_taskbar)),
+        ("capture", "system_audio", flag(s.system_audio)),
+        ("capture", "microphone", flag(s.microphone)),
+        ("keys", "enabled", flag(s.keys_enabled)),
+        ("keys", "anchor", s.keys_anchor.name().to_string()),
+        ("keys", "margin_pct", s.keys_margin_pct.to_string()),
+        ("keys", "size", size.to_string()),
+        ("keys", "theme", theme.to_string()),
+        ("keys", "bg", format!("#{:06X}", s.keys_bg)),
+        ("keys", "fg", format!("#{:06X}", s.keys_fg)),
+        ("keys", "opacity", s.keys_opacity.to_string()),
+        ("keys", "max", s.keys_max.to_string()),
+        ("keys", "linger_ms", s.keys_linger_ms.to_string()),
+        ("mouse", "click_ripple", flag(s.click_ripple)),
+        ("output", "quality", quality.to_string()),
+        ("output", "fps", s.fps.to_string()),
+        ("output", "dir", s.dir.clone()),
+        ("state", "last_region", s.last_region.clone()),
+    ]);
+    out
+}
+
+/// `text` with every value of `s` written in, keeping comments and unknown keys.
+pub fn render(text: &str, s: &Settings) -> String {
+    entries(s).iter().fold(text.to_string(), |text, (section, key, value)| {
+        set_value(&text, section, key, value)
+    })
 }
 
 /// `text` with `key` in `[section]` set to `value`, keeping every other line as it is.
@@ -261,6 +356,35 @@ mod tests {
         assert_eq!(s.keys_linger_ms, defaults.keys_linger_ms);
         assert_eq!((s.quality, s.fps, s.dir.as_str()), (Quality::Small, 60, "D:/Videos"));
         assert!(parse("[meta]\nversion=2\n").newer_version);
+    }
+
+    #[test]
+    fn render_round_trips_and_keeps_foreign_lines() {
+        let mut s = Settings::default();
+        s.hotkeys[2] = Hotkey::parse("Ctrl+Win+F5").unwrap();
+        s.desktop_taskbar = true;
+        s.keys_anchor = Anchor::MiddleLeft;
+        s.keys_theme = Theme::Custom;
+        s.keys_bg = 0x12AB34;
+        s.keys_opacity = 55;
+        s.quality = Quality::Small;
+        s.dir = "D:/录屏".to_string();
+        s.last_region = "a;b".to_string();
+        let text = render(
+            "; mine
+[future]
+key=value
+",
+            &s,
+        );
+        assert_eq!(parse(&text).settings, s);
+        assert!(text.starts_with(
+            "; mine
+[future]
+key=value
+"
+        ));
+        assert_eq!(render(&text, &s), text);
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub fn prepare() -> Option<Prepared> {
     }
 }
 
-fn text_format(write: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+pub fn text_format(write: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
         write.CreateTextFormat(
             w!("Segoe UI"),
@@ -360,7 +360,7 @@ impl Layer {
     }
 }
 
-fn rgba(c: [f32; 3], a: f32) -> D2D1_COLOR_F {
+pub fn rgba(c: [f32; 3], a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: c[0],
         g: c[1],
@@ -369,12 +369,17 @@ fn rgba(c: [f32; 3], a: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn rgb(c: u32) -> [f32; 3] {
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8].map(|v| f32::from(v) / 255.0)
+}
+
 /// Keycap background, its opacity and the text colour.
-fn theme(theme: Theme) -> ([f32; 3], f32, [f32; 3]) {
-    match theme {
+fn colors(options: &Options) -> ([f32; 3], f32, [f32; 3]) {
+    match options.theme {
         Theme::Dark => ([0.08, 0.08, 0.08], 0.72, [1.0, 1.0, 1.0]),
         Theme::Light => ([0.97, 0.97, 0.97], 0.9, [0.1, 0.1, 0.1]),
         Theme::Yellow => ([1.0, 0.84, 0.0], 0.92, [0.1, 0.1, 0.1]),
+        Theme::Custom => (rgb(options.bg), options.opacity as f32 / 100.0, rgb(options.fg)),
     }
 }
 
@@ -386,6 +391,10 @@ pub struct Options {
     pub margin_pct: u32,
     pub size: KeySize,
     pub theme: Theme,
+    /// 0xRRGGBB colours and opacity in percent for `Theme::Custom`.
+    pub bg: u32,
+    pub fg: u32,
+    pub opacity: u32,
     pub max: u32,
     pub linger_ms: u32,
     /// Hotkeys never appear in the key bar.
@@ -529,78 +538,23 @@ impl Overlay {
     }
 
     fn paint_bar(&mut self, shown: &[Shown]) -> Result<()> {
-        let cap = self.cap;
-        let (gap, pad) = (cap / 5, cap * 3 / 10);
-        let mut caps = Vec::with_capacity(shown.len());
-        for s in shown {
-            let text: Vec<u16> = s.text.encode_utf16().collect();
-            unsafe {
-                let layout = self.write.CreateTextLayout(&text, &self.format, 10_000.0, cap as f32)?;
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut metrics)?;
-                let width = (metrics.widthIncludingTrailingWhitespace.ceil() as i32 + 2 * pad).max(cap);
-                caps.push((layout, metrics, width));
-            }
-        }
-        let widths: Vec<i32> = caps.iter().map(|c| c.2).collect();
-        let first = first_fitting(&widths, gap, self.frame.width as i32 - 2 * self.margin);
-        let caps = &caps[first..];
-        let row = caps.iter().map(|c| c.2).sum::<i32>() + gap * (caps.len() as i32 - 1).max(0);
-        let (mut x, top) = place(
-            self.options.anchor,
-            self.frame,
-            Size::new(row.max(0) as u32, cap as u32),
-            self.margin,
-        );
-        self.bar_top = top;
-        let (back, back_alpha, fore) = theme(self.options.theme);
-        let stroke = (cap as f32 / 20.0).max(1.0);
         let target = &self.bar.target;
         unsafe {
             self.compositor.lock.Enter();
             target.BeginDraw();
             target.Clear(Some(&rgba([0.0; 3], 0.0)));
-            let brush = target.CreateSolidColorBrush(&rgba(back, 1.0), None);
-            if let Ok(brush) = &brush {
-                for ((layout, metrics, width), s) in caps.iter().zip(&shown[first..]) {
-                    let (left, right) = (x as f32, (x + width) as f32);
-                    let shape = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left,
-                            top: 0.0,
-                            right,
-                            bottom: cap as f32,
-                        },
-                        radiusX: cap as f32 * 0.18,
-                        radiusY: cap as f32 * 0.18,
-                    };
-                    brush.SetColor(&rgba(back, back_alpha * s.alpha));
-                    target.FillRoundedRectangle(&shape, brush);
-                    if s.held {
-                        let inset = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: left + stroke / 2.0,
-                                top: stroke / 2.0,
-                                right: right - stroke / 2.0,
-                                bottom: cap as f32 - stroke / 2.0,
-                            },
-                            ..shape
-                        };
-                        brush.SetColor(&rgba(fore, 0.6 * s.alpha));
-                        target.DrawRoundedRectangle(&inset, brush, stroke, None);
-                    }
-                    brush.SetColor(&rgba(fore, s.alpha));
-                    let origin = Vector2 {
-                        x: left + (*width as f32 - metrics.widthIncludingTrailingWhitespace) / 2.0,
-                        y: (cap as f32 - metrics.height) / 2.0,
-                    };
-                    target.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    x += width + gap;
-                }
-            }
+            let keys = Keys {
+                write: &self.write,
+                format: &self.format,
+                options: &self.options,
+                frame: self.frame,
+                cap: self.cap,
+                margin: self.margin,
+            };
+            let top = paint_keycaps(target, &keys, shown, false);
             let ended = target.EndDraw(None, None);
             self.compositor.lock.Leave();
-            brush?;
+            self.bar_top = top?;
             ended
         }
     }
@@ -629,4 +583,84 @@ impl Overlay {
         }
         Ok(layer)
     }
+}
+
+/// What the key bar needs to lay out its keycaps; shared with the settings preview.
+pub struct Keys<'a> {
+    pub write: &'a IDWriteFactory,
+    pub format: &'a IDWriteTextFormat,
+    pub options: &'a Options,
+    pub frame: Size,
+    pub cap: i32,
+    pub margin: i32,
+}
+
+/// Draws the keycaps between BeginDraw and EndDraw and returns the top of the row in the frame. The
+/// row is drawn at that top when `in_frame`, otherwise at 0 into a layer one keycap high.
+pub fn paint_keycaps(target: &ID2D1RenderTarget, keys: &Keys, shown: &[Shown], in_frame: bool) -> Result<i32> {
+    let cap = keys.cap;
+    let (gap, pad) = (cap / 5, cap * 3 / 10);
+    let mut caps = Vec::with_capacity(shown.len());
+    for s in shown {
+        let text: Vec<u16> = s.text.encode_utf16().collect();
+        unsafe {
+            let layout = keys.write.CreateTextLayout(&text, keys.format, 10_000.0, cap as f32)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let width = (metrics.widthIncludingTrailingWhitespace.ceil() as i32 + 2 * pad).max(cap);
+            caps.push((layout, metrics, width));
+        }
+    }
+    let widths: Vec<i32> = caps.iter().map(|c| c.2).collect();
+    let first = first_fitting(&widths, gap, keys.frame.width as i32 - 2 * keys.margin);
+    let caps = &caps[first..];
+    let row = caps.iter().map(|c| c.2).sum::<i32>() + gap * (caps.len() as i32 - 1).max(0);
+    let (mut x, top) = place(
+        keys.options.anchor,
+        keys.frame,
+        Size::new(row.max(0) as u32, cap as u32),
+        keys.margin,
+    );
+    let y = if in_frame { top as f32 } else { 0.0 };
+    let (back, back_alpha, fore) = colors(keys.options);
+    let stroke = (cap as f32 / 20.0).max(1.0);
+    unsafe {
+        let brush = target.CreateSolidColorBrush(&rgba(back, 1.0), None)?;
+        for ((layout, metrics, width), s) in caps.iter().zip(&shown[first..]) {
+            let (left, right) = (x as f32, (x + width) as f32);
+            let shape = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top: y,
+                    right,
+                    bottom: y + cap as f32,
+                },
+                radiusX: cap as f32 * 0.18,
+                radiusY: cap as f32 * 0.18,
+            };
+            brush.SetColor(&rgba(back, back_alpha * s.alpha));
+            target.FillRoundedRectangle(&shape, &brush);
+            if s.held {
+                let inset = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: left + stroke / 2.0,
+                        top: y + stroke / 2.0,
+                        right: right - stroke / 2.0,
+                        bottom: y + cap as f32 - stroke / 2.0,
+                    },
+                    ..shape
+                };
+                brush.SetColor(&rgba(fore, 0.6 * s.alpha));
+                target.DrawRoundedRectangle(&inset, &brush, stroke, None);
+            }
+            brush.SetColor(&rgba(fore, s.alpha));
+            let origin = Vector2 {
+                x: left + (*width as f32 - metrics.widthIncludingTrailingWhitespace) / 2.0,
+                y: y + (cap as f32 - metrics.height) / 2.0,
+            };
+            target.DrawTextLayout(origin, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            x += width + gap;
+        }
+    }
+    Ok(top)
 }
