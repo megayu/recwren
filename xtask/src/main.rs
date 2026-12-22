@@ -1,5 +1,9 @@
 //! Development tasks: `cargo xtask verify [--real | --plan]` and `cargo xtask doctor`.
 
+mod decode;
+mod pattern;
+mod recording;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -41,8 +45,8 @@ $p = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess
 /// Allowed direct dependencies per workspace package (check C19).
 const DEPENDENCY_ALLOWLIST: &[(&str, &[&str])] = &[
     ("recwren-core", &[]),
-    ("recwren", &["recwren-core", "windows"]),
-    ("xtask", &[]),
+    ("recwren", &["recwren-core", "windows", "windows-core"]),
+    ("xtask", &["windows"]),
 ];
 
 enum Status {
@@ -202,6 +206,7 @@ fn verify(real: bool) -> ExitCode {
         } else {
             report.add("hotkeys", check_hotkeys());
             report.add("idle", check_idle());
+            report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
         }
     } else {
         let status = match real_reason() {

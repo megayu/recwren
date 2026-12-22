@@ -8,7 +8,7 @@ fn main() {
     let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
     let code = match cli::parse(args) {
         Ok(inv) => match inv.command {
-            Command::Tray => platform::tray::run(),
+            Command::Tray => platform::tray::run(inv.config.as_deref()),
             Command::Help => {
                 platform::console::attach();
                 print!("{}", cli::help());
@@ -18,6 +18,11 @@ fn main() {
                 platform::console::attach();
                 println!("recwren {}", env!("CARGO_PKG_VERSION"));
                 exit::OK
+            }
+            Command::Record(mode) => {
+                platform::console::attach();
+                let seconds = inv.seconds.unwrap_or(1);
+                platform::record_cli::run(mode, seconds, inv.config.as_deref(), inv.json)
             }
             Command::CheckHotkeys => {
                 platform::console::attach();

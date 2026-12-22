@@ -2,5 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod disk;
+pub mod encode_params;
+pub mod geometry;
 pub mod hotkey;
 pub mod lang;
+pub mod naming;
+pub mod recorder_state;
+pub mod settings;

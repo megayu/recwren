@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "recwren-core",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -182,3 +183,6 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "windows",
+]

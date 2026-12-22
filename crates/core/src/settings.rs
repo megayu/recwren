@@ -1,0 +1,219 @@
+//! Settings model and INI v1 parsing. Unknown keys are ignored; invalid values fall back to the default.
+
+use crate::encode_params::Quality;
+use crate::hotkey::{Action, Hotkey};
+
+pub const VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+const ANCHORS: [(&str, Anchor); 9] = [
+    ("top-left", Anchor::TopLeft),
+    ("top-center", Anchor::TopCenter),
+    ("top-right", Anchor::TopRight),
+    ("middle-left", Anchor::MiddleLeft),
+    ("center", Anchor::Center),
+    ("middle-right", Anchor::MiddleRight),
+    ("bottom-left", Anchor::BottomLeft),
+    ("bottom-center", Anchor::BottomCenter),
+    ("bottom-right", Anchor::BottomRight),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySize {
+    Small,
+    Medium,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+    Yellow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// Indexed like `Action::ALL`.
+    pub hotkeys: [Hotkey; 3],
+    pub desktop_taskbar: bool,
+    pub system_audio: bool,
+    pub microphone: bool,
+    pub keys_enabled: bool,
+    pub keys_anchor: Anchor,
+    pub keys_margin_pct: u32,
+    pub keys_size: KeySize,
+    pub keys_theme: Theme,
+    pub keys_max: u32,
+    pub keys_linger_ms: u32,
+    pub click_ripple: bool,
+    pub quality: Quality,
+    pub fps: u32,
+    /// Empty means the default folder (Videos\Recwren).
+    pub dir: String,
+    pub last_region: String,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            hotkeys: Action::ALL.map(Action::default_hotkey),
+            desktop_taskbar: false,
+            system_audio: false,
+            microphone: false,
+            keys_enabled: true,
+            keys_anchor: Anchor::BottomCenter,
+            keys_margin_pct: 6,
+            keys_size: KeySize::Medium,
+            keys_theme: Theme::Dark,
+            keys_max: 8,
+            keys_linger_ms: 2000,
+            click_ripple: true,
+            quality: Quality::Balanced,
+            fps: 30,
+            dir: String::new(),
+            last_region: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub settings: Settings,
+    /// Written by a newer Recwren: use it, but never write it back.
+    pub newer_version: bool,
+}
+
+pub fn parse(text: &str) -> Loaded {
+    let mut s = Settings::default();
+    let mut newer_version = false;
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with([';', '#']) {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        let flag = |current: bool| match value {
+            "1" => true,
+            "0" => false,
+            _ => current,
+        };
+        let number = |current: u32, min: u32, max: u32| {
+            value
+                .parse()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .unwrap_or(current)
+        };
+        match (section.as_str(), key.as_str()) {
+            ("meta", "version") => newer_version = value.parse::<u32>().is_ok_and(|v| v > VERSION),
+            ("hotkeys", name) => {
+                if let (Some(i), Ok(hotkey)) = (Action::ALL.iter().position(|a| a.name() == name), Hotkey::parse(value))
+                {
+                    s.hotkeys[i] = hotkey;
+                }
+            }
+            ("capture", "desktop_taskbar") => s.desktop_taskbar = flag(s.desktop_taskbar),
+            ("capture", "system_audio") => s.system_audio = flag(s.system_audio),
+            ("capture", "microphone") => s.microphone = flag(s.microphone),
+            ("keys", "enabled") => s.keys_enabled = flag(s.keys_enabled),
+            ("keys", "anchor") => {
+                if let Some(&(_, a)) = ANCHORS.iter().find(|(n, _)| *n == value) {
+                    s.keys_anchor = a;
+                }
+            }
+            ("keys", "margin_pct") => s.keys_margin_pct = number(s.keys_margin_pct, 0, 20),
+            ("keys", "size") => {
+                s.keys_size = match value {
+                    "s" => KeySize::Small,
+                    "m" => KeySize::Medium,
+                    "l" => KeySize::Large,
+                    _ => s.keys_size,
+                }
+            }
+            ("keys", "theme") => {
+                s.keys_theme = match value {
+                    "dark" => Theme::Dark,
+                    "light" => Theme::Light,
+                    "yellow" => Theme::Yellow,
+                    _ => s.keys_theme,
+                }
+            }
+            ("keys", "max") => s.keys_max = number(s.keys_max, 1, 20),
+            ("keys", "linger_ms") => s.keys_linger_ms = number(s.keys_linger_ms, 500, 10_000),
+            ("mouse", "click_ripple") => s.click_ripple = flag(s.click_ripple),
+            ("output", "quality") => {
+                s.quality = match value {
+                    "clear" => Quality::Clear,
+                    "balanced" => Quality::Balanced,
+                    "small" => Quality::Small,
+                    _ => s.quality,
+                }
+            }
+            ("output", "fps") => s.fps = if value == "60" { 60 } else { 30 },
+            ("output", "dir") => s.dir = value.to_string(),
+            ("state", "last_region") => s.last_region = value.to_string(),
+            _ => {}
+        }
+    }
+    Loaded {
+        settings: s,
+        newer_version,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_v1() {
+        assert_eq!(
+            parse(""),
+            Loaded {
+                settings: Settings::default(),
+                newer_version: false
+            }
+        );
+        let text = "[meta]\nversion=1\n\n[hotkeys]\ndesktop=Ctrl+Shift+F9\nwindow=nonsense\n\n[capture]\ndesktop_taskbar=1\n\
+                    microphone=yes\n\n[keys]\nanchor=top-right\nmargin_pct=99\nsize=l\ntheme=yellow\nmax=12\nlinger_ms=100\n\n\
+                    [output]\nquality=small\nfps=60\ndir=D:/Videos\nunknown=1\n\n[future]\nkey=value\n";
+        let loaded = parse(text);
+        let s = &loaded.settings;
+        let defaults = Settings::default();
+        assert!(!loaded.newer_version);
+        assert_eq!(s.hotkeys[0].to_string(), "Ctrl+Shift+F9");
+        assert_eq!(s.hotkeys[1], defaults.hotkeys[1]);
+        assert!(s.desktop_taskbar);
+        assert!(!s.microphone);
+        assert_eq!(s.keys_anchor, Anchor::TopRight);
+        assert_eq!(s.keys_margin_pct, defaults.keys_margin_pct);
+        assert_eq!(
+            (s.keys_size, s.keys_theme, s.keys_max),
+            (KeySize::Large, Theme::Yellow, 12)
+        );
+        assert_eq!(s.keys_linger_ms, defaults.keys_linger_ms);
+        assert_eq!((s.quality, s.fps, s.dir.as_str()), (Quality::Small, 60, "D:/Videos"));
+        assert!(parse("[meta]\nversion=2\n").newer_version);
+    }
+}

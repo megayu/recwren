@@ -1,0 +1,152 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use recwren_core::geometry::Size;
+use windows::Win32::Foundation::E_NOTIMPL;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::core::{Error, GUID, HSTRING, Interface, PWSTR, Ref, Result, implement};
+
+use super::d3d::Gpu;
+
+pub struct EncoderInfo {
+    pub name: String,
+    pub hardware: bool,
+}
+
+/// H.264 in an MP4 through the Media Foundation sink writer; hardware encoders are preferred.
+pub struct Encoder {
+    writer: IMFSinkWriter,
+    _manager: IMFDXGIDeviceManager,
+    stream: u32,
+    pub info: EncoderInfo,
+}
+
+fn pack(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+unsafe fn video_type(subtype: &GUID, size: Size, fps: u32) -> Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(size.width, size.height))?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+        t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        Ok(t)
+    }
+}
+
+impl Encoder {
+    /// Writes to `path` as MP4 regardless of its extension.
+    pub fn new(gpu: &Gpu, path: &Path, size: Size, fps: u32, bitrate: u32) -> Result<Encoder> {
+        unsafe {
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.ok_or_else(Error::empty)?;
+            manager.ResetDevice(&gpu.device, token)?;
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 3)?;
+            let attributes = attributes.ok_or_else(Error::empty)?;
+            attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attributes)?;
+            let output = video_type(&MFVideoFormat_H264, size, fps)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            let stream = writer.AddStream(&output)?;
+            writer.SetInputMediaType(stream, &video_type(&MFVideoFormat_NV12, size, fps)?, None)?;
+            writer.BeginWriting()?;
+            let info = encoder_info(&writer, stream);
+            Ok(Encoder {
+                writer,
+                _manager: manager,
+                stream,
+                info,
+            })
+        }
+    }
+
+    /// Queues `texture` for encoding; `free` turns true once the encoder no longer reads it.
+    pub fn write(&self, texture: &ID3D11Texture2D, time: i64, duration: i64, free: &Arc<AtomicBool>) -> Result<()> {
+        unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+            buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+            let tracked = MFCreateTrackedSample()?;
+            let sample: IMFSample = tracked.cast()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration)?;
+            free.store(false, Ordering::Release);
+            let callback: IMFAsyncCallback = Released(free.clone()).into();
+            tracked.SetAllocator(&callback, None)?;
+            self.writer.WriteSample(self.stream, &sample)
+        }
+    }
+
+    pub fn finish(self) -> Result<()> {
+        unsafe { self.writer.Finalize() }
+    }
+}
+
+#[implement(IMFAsyncCallback)]
+struct Released(Arc<AtomicBool>);
+
+impl IMFAsyncCallback_Impl for Released_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, _result: Ref<IMFAsyncResult>) -> Result<()> {
+        self.0.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+unsafe fn encoder_info(writer: &IMFSinkWriter, stream: u32) -> EncoderInfo {
+    let mut info = EncoderInfo {
+        name: String::new(),
+        hardware: false,
+    };
+    let Ok(writer) = writer.cast::<IMFSinkWriterEx>() else {
+        return info;
+    };
+    for index in 0.. {
+        let mut category = GUID::zeroed();
+        let mut transform = None;
+        if unsafe { writer.GetTransformForStream(stream, index, Some(&mut category), &mut transform) }.is_err() {
+            break;
+        }
+        if category != MFT_CATEGORY_VIDEO_ENCODER {
+            continue;
+        }
+        if let Some(attributes) = transform.and_then(|t| unsafe { t.GetAttributes() }.ok()) {
+            info.hardware = unsafe { attributes.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute) }.is_ok();
+            let mut name = PWSTR::null();
+            let mut length = 0;
+            if unsafe { attributes.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut length) }.is_ok() {
+                info.name = unsafe { name.to_string() }.unwrap_or_default();
+                unsafe { CoTaskMemFree(Some(name.0 as _)) };
+            }
+        }
+    }
+    if info.name.is_empty() {
+        info.name = if info.hardware {
+            "hardware H.264"
+        } else {
+            "Microsoft H.264 (software)"
+        }
+        .to_string();
+    }
+    info
+}

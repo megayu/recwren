@@ -1,23 +1,27 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::time::Instant;
 
 use recwren_core::cli::exit;
 use recwren_core::hotkey::Action;
 use recwren_core::lang::Lang;
+use recwren_core::recorder_state::{self, Command, Effect, Mode};
+use recwren_core::settings::Settings;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Videos, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath, Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::{hotkey, icon, single_instance};
+use super::recorder::{self, End, Outcome, Recording};
+use super::{config, desktop_request, hotkey, icon, output, single_instance};
 
 const WM_TRAY: u32 = WM_APP + 2;
+/// Posted by the recording thread when its file is closed; wparam is the session id.
+const WM_RECORDING_ENDED: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 const IDM_TASKBAR: usize = 1;
 const IDM_OPEN_FOLDER: usize = 2;
@@ -29,6 +33,10 @@ struct State {
     include_taskbar: bool,
     icon: HICON,
     taskbar_created: u32,
+    settings: Settings,
+    recorder: recorder_state::State,
+    next_session: u32,
+    recording: Option<(u32, Recording)>,
 }
 
 thread_local! {
@@ -39,7 +47,7 @@ fn state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with_borrow_mut(|s| s.as_mut().map(f))
 }
 
-pub fn run() -> i32 {
+pub fn run(config_file: Option<&str>) -> i32 {
     let Some(_guard) = single_instance::acquire() else {
         return exit::OK;
     };
@@ -54,11 +62,16 @@ pub fn run() -> i32 {
         if RegisterClassW(&class) == 0 {
             return exit::FAILURE;
         }
+        let settings = config::load(config_file);
         STATE.set(Some(State {
             lang: Lang::from_langid(GetUserDefaultUILanguage()),
-            include_taskbar: false,
+            include_taskbar: settings.desktop_taskbar,
             icon: icon::tray_icon(false).unwrap_or_default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            settings,
+            recorder: recorder_state::State::Idle,
+            next_session: 1,
+            recording: None,
         }));
         // A hidden top-level window rather than a message-only one: the tray menu needs a foreground window.
         let Ok(window) = CreateWindowExW(
@@ -130,10 +143,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 show_settings(window);
                 LRESULT(0)
             }
-            // Recording is started from here once the capture pipeline exists (M2).
-            WM_HOTKEY => LRESULT(0),
+            WM_HOTKEY => {
+                on_hotkey(window, wparam.0, Instant::now());
+                LRESULT(0)
+            }
+            WM_RECORDING_ENDED => {
+                on_recording_ended(window, wparam.0 as u32);
+                LRESULT(0)
+            }
             WM_CLOSE => {
-                quit(window);
+                apply(window, Command::Quit, Instant::now());
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -192,23 +211,16 @@ unsafe fn show_menu(window: HWND) {
             }
             IDM_OPEN_FOLDER => open_video_folder(),
             IDM_SETTINGS => show_settings(window),
-            IDM_EXIT => quit(window),
+            IDM_EXIT => apply(window, Command::Quit, Instant::now()),
             _ => {}
         }
     }
 }
 
-fn video_folder() -> Option<PathBuf> {
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
-        let text = path.to_string().ok();
-        CoTaskMemFree(Some(path.0 as *const _));
-        Some(PathBuf::from(text?).join("Recwren"))
-    }
-}
-
 fn open_video_folder() {
-    let Some(folder) = video_folder() else { return };
+    let Some(folder) = state(|s| output::dir(&s.settings)).flatten() else {
+        return;
+    };
     if std::fs::create_dir_all(&folder).is_err() {
         return;
     }
@@ -237,6 +249,124 @@ unsafe fn show_settings(window: HWND) {
             w!("Recwren"),
             MB_OK | MB_ICONINFORMATION,
         );
+    }
+}
+
+unsafe fn on_hotkey(window: HWND, id: usize, at: Instant) {
+    let Some(&action) = Action::ALL.get(id.wrapping_sub(1)) else {
+        return;
+    };
+    let mode = match action {
+        Action::Desktop => Mode::Desktop,
+        Action::Window => Mode::Window,
+        Action::Region => Mode::Region,
+    };
+    // Window and region recording come in M3.
+    if mode == Mode::Desktop {
+        unsafe { apply(window, Command::Toggle(mode), at) };
+    }
+}
+
+unsafe fn apply(window: HWND, command: Command, at: Instant) {
+    let Some(effect) = state(|s| {
+        let (next, effect) = recorder_state::step(s.recorder, command, s.next_session);
+        s.recorder = next;
+        if matches!(effect, Effect::Start { .. }) {
+            s.next_session += 1;
+        }
+        effect
+    }) else {
+        return;
+    };
+    unsafe {
+        match effect {
+            Effect::None => {}
+            Effect::Start { session, .. } => start_recording(window, session, at),
+            Effect::Stop { .. } => {
+                if let Some((_, recording)) = state(|s| s.recording.take()).flatten() {
+                    finished(window, recording.stop());
+                }
+            }
+            Effect::Exit => quit(window),
+        }
+    }
+}
+
+unsafe fn start_recording(window: HWND, session: u32, at: Instant) {
+    let Some(request) = state(|s| desktop_request(&s.settings, s.include_taskbar, s.lang, at)) else {
+        return;
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err(e) => {
+            unsafe {
+                finished(
+                    window,
+                    Outcome {
+                        end: End::Failed,
+                        error: Some(e),
+                        ..Default::default()
+                    },
+                );
+                apply(window, Command::Ended { session }, at);
+            }
+            return;
+        }
+    };
+    let raw = window.0 as isize;
+    let recording = recorder::start(request, move || unsafe {
+        let window = HWND(raw as *mut core::ffi::c_void);
+        let _ = PostMessageW(Some(window), WM_RECORDING_ENDED, WPARAM(session as usize), LPARAM(0));
+    });
+    state(|s| s.recording = Some((session, recording)));
+    unsafe { set_icon(window, true) };
+}
+
+unsafe fn on_recording_ended(window: HWND, session: u32) {
+    // The recording ended by itself (error, low disk) rather than by the hotkey.
+    let ended = state(|s| match &s.recording {
+        Some((id, _)) if *id == session => s.recording.take(),
+        _ => None,
+    })
+    .flatten();
+    unsafe {
+        if let Some((_, recording)) = ended {
+            finished(window, recording.wait());
+        }
+        apply(window, Command::Ended { session }, Instant::now());
+    }
+}
+
+unsafe fn finished(window: HWND, outcome: Outcome) {
+    let lang = state(|s| s.lang).unwrap_or(Lang::En);
+    unsafe {
+        set_icon(window, false);
+        let text = match (&outcome.error, outcome.end) {
+            (Some(e), _) => format!("{}{e}", lang.pick("录制失败：", "Recording failed: ")),
+            (None, End::DiskLow) => lang
+                .pick(
+                    "磁盘空间不足，录制已停止并保存。",
+                    "Disk space is low; the recording was stopped and saved.",
+                )
+                .to_string(),
+            _ => return,
+        };
+        MessageBoxW(
+            Some(window),
+            &HSTRING::from(text),
+            w!("Recwren"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+unsafe fn set_icon(window: HWND, recording: bool) {
+    let Some(new) = icon::tray_icon(recording) else { return };
+    if let Some(old) = state(|s| std::mem::replace(&mut s.icon, new)) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &notify_data(window));
+            let _ = DestroyIcon(old);
+        }
     }
 }
 
