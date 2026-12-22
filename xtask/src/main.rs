@@ -1,19 +1,28 @@
-//! Development tasks: `cargo xtask verify [--real | --plan]` and `cargo xtask doctor`.
+//! Development tasks: `cargo xtask verify [--real [--long] | --plan]`, `cargo xtask dist` and `cargo xtask doctor`.
 
 mod decode;
 mod pattern;
 mod recording;
 mod sync;
+mod tray;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 const EXE_SIZE_LIMIT: u64 = 1_536 * 1024;
 const EXE_SIZE_TARGET: u64 = 1_024 * 1024;
 const IDLE_MEMORY_LIMIT: u64 = 8 * 1024 * 1024;
 const IDLE_THREAD_LIMIT: u64 = 4;
+const SETTINGS_OPEN_LIMIT: Duration = Duration::from_millis(200);
+const SETTINGS_MEMORY_LIMIT: u64 = 10 * 1024 * 1024;
+/// How close to the idle value memory must fall after the settings window closes.
+const SETTINGS_RETURN_SLACK: u64 = 1024 * 1024;
+const LONG_SYNC_SECONDS: u32 = 600;
 const MIN_OS_BUILD: u32 = 19041;
 
 /// Prints "<private working set bytes> <own threads> <all threads>". Budget 5 counts only threads whose
@@ -95,19 +104,21 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["verify"] => verify(false),
-        ["verify", "--real"] => verify(true),
+        ["verify"] => verify(None),
+        ["verify", "--real"] => verify(Some(false)),
+        ["verify", "--real", "--long"] => verify(Some(true)),
         // For machines without the repository: runs only the real layer against a copied exe.
-        ["verify", "--real", "--exe", exe] => {
+        ["verify", "--real", flags @ .., "--exe", exe] if matches!(flags, [] | ["--long"]) => {
             let _ = EXE.set(PathBuf::from(exe));
             let mut report = Report(Vec::new());
-            real_layer(&mut report);
+            real_layer(&mut report, !flags.is_empty());
             report.finish()
         }
         ["verify", "--plan"] => plan(),
+        ["dist"] => dist(),
         ["doctor"] => doctor(),
         _ => {
-            eprintln!("usage: cargo xtask verify [--real [--exe PATH] | --plan] | doctor");
+            eprintln!("usage: cargo xtask verify [--real [--long] [--exe PATH] | --plan] | dist | doctor");
             ExitCode::from(2)
         }
     }
@@ -183,7 +194,8 @@ fn plan() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn verify(real: bool) -> ExitCode {
+/// `real` is `None` for the fast layer only, `Some(long)` to add the real layer.
+fn verify(real: Option<bool>) -> ExitCode {
     let mut report = Report(Vec::new());
     report.add("fmt", cargo(&["fmt", "--all", "--", "--check"]));
     report.add(
@@ -212,11 +224,11 @@ fn verify(real: bool) -> ExitCode {
         },
     );
 
-    if real {
+    if let Some(long) = real {
         if !built_ok {
             report.add("real layer", Status::NotRun("release build failed".into()));
         } else {
-            real_layer(&mut report);
+            real_layer(&mut report, long);
         }
     } else {
         let status = match real_reason() {
@@ -228,13 +240,21 @@ fn verify(real: bool) -> ExitCode {
     report.finish()
 }
 
-fn real_layer(report: &mut Report) {
+fn real_layer(report: &mut Report, long: bool) {
+    report.add(
+        "exe",
+        match sha256(&exe_path()) {
+            Some(hash) => Status::Passed(format!("{} sha256 {hash}", exe_path().display())),
+            None => Status::Failed(format!("cannot hash {}", exe_path().display())),
+        },
+    );
     if !interactive_desktop() {
         report.add("real layer", Status::Skipped("no interactive desktop".into()));
         return;
     }
     report.add("hotkeys", check_hotkeys());
     report.add("idle", check_idle());
+    report.add("region hotkey", tray::check_picker(&exe_path(), &temp_dir("picker")));
     report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
     report.add(
         "window recording",
@@ -245,7 +265,48 @@ fn real_layer(report: &mut Report) {
         recording::check_region(&exe_path(), &temp_dir("region")),
     );
     report.add("overlay", recording::check_overlay(&exe_path(), &temp_dir("overlay")));
-    report.add("audio sync", sync::check(&exe_path(), &temp_dir("sync")));
+    if long {
+        let (idle, sync) = tray::idle_during(&exe_path(), &temp_dir("idle-long"), || {
+            sync::check(&exe_path(), &temp_dir("sync"), LONG_SYNC_SECONDS, true)
+        });
+        report.add("audio sync", sync);
+        report.add("idle long", idle);
+    } else {
+        report.add("audio sync", sync::check(&exe_path(), &temp_dir("sync"), 30, false));
+    }
+}
+
+/// Lowercase hex SHA-256 of a file.
+fn sha256(path: &Path) -> Option<String> {
+    let text = output("certutil", &["-hashfile", path.to_str()?, "SHA256"])?;
+    let hash: String = text.lines().nth(1)?.split_whitespace().collect();
+    (hash.len() == 64).then(|| hash.to_lowercase())
+}
+
+/// Builds the release exe once and puts it with its SHA-256 under target/dist/<version>; the real
+/// layer is then run on that file with `--exe`, and the same file is published.
+fn dist() -> ExitCode {
+    if !matches!(
+        cargo(&["build", "--release", "--package", "recwren", "--quiet"]),
+        Status::Passed(_)
+    ) {
+        eprintln!("release build failed");
+        return ExitCode::FAILURE;
+    }
+    let dir = root().join("target/dist").join(env!("CARGO_PKG_VERSION"));
+    let exe = dir.join("recwren.exe");
+    let copied =
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::copy(root().join("target/release/recwren.exe"), &exe));
+    let Some(hash) = copied.ok().and_then(|_| sha256(&exe)) else {
+        eprintln!("cannot copy or hash {}", exe.display());
+        return ExitCode::FAILURE;
+    };
+    if std::fs::write(dir.join("recwren.exe.sha256"), format!("{hash} *recwren.exe\n")).is_err() {
+        eprintln!("cannot write the checksum file");
+        return ExitCode::FAILURE;
+    }
+    println!("{}\nsha256 {hash}", exe.display());
+    ExitCode::SUCCESS
 }
 
 fn check_dependencies() -> Status {
@@ -347,51 +408,87 @@ fn check_hotkeys() -> Status {
     }
 }
 
-/// Budgets 2 and 5, plus single instance: a second launch exits and leaves one process.
+/// Budgets 2, 5, 6 and 23, plus single instance: a second launch exits and opens the settings window.
 fn check_idle() -> Status {
-    let config = temp_dir("idle").join("recwren.ini");
-    // An existing INI skips the first-run settings window, so the tray alone is measured.
-    if std::fs::write(
-        &config,
-        "[meta]
-version=1
-",
-    )
-    .is_err()
-    {
-        return Status::Failed("cannot write the INI".into());
-    }
-    let Ok(mut tray) = Command::new(exe_path()).arg("--config").arg(&config).spawn() else {
-        return Status::Failed("cannot start recwren.exe".into());
+    let dir = temp_dir("idle");
+    let tray = match tray::Tray::start(&exe_path(), &dir) {
+        Ok(t) => t,
+        Err(e) => return Status::Failed(e),
     };
-    let result = measure_idle(tray.id(), &config);
-    // The second launch opened the settings; taskkill closes visible windows first, so ask again.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut asked = Instant::now() - Duration::from_secs(1);
-    while Instant::now() < deadline {
-        if asked.elapsed() >= Duration::from_secs(1) {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &tray.id().to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            asked = Instant::now();
-        }
-        if let Ok(Some(_)) = tray.try_wait() {
-            return result;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    let result = measure_idle(&tray, &dir);
+    match tray.stop() {
+        Ok(()) => result,
+        Err(e) => Status::Failed(e),
     }
-    let _ = tray.kill();
-    Status::Failed("tray did not exit within 5 s after WM_CLOSE".into())
 }
 
-fn measure_idle(pid: u32, config: &Path) -> Status {
+fn measure_idle(tray: &tray::Tray, dir: &Path) -> Status {
     std::thread::sleep(Duration::from_secs(10));
-    let probe = config.with_file_name("probe.ps1");
-    if std::fs::write(&probe, IDLE_PROBE).is_err() {
-        return Status::Failed("cannot write probe script".into());
+    let (memory, threads, all_threads) = match probe(tray.pid(), dir) {
+        Ok(v) => v,
+        Err(e) => return Status::Failed(e),
+    };
+    let started = Instant::now();
+    let mut second = match Command::new(exe_path()).arg("--config").arg(&tray.config).spawn() {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e.to_string()),
+    };
+    let exited = tray::wait_for(Duration::from_secs(3), || second.try_wait().ok().flatten());
+    match exited {
+        Some(s) if s.success() => {}
+        Some(s) => return Status::Failed(format!("second instance exited with {s}")),
+        None => {
+            let _ = second.kill();
+            return Status::Failed("second instance did not exit within 3 s".into());
+        }
     }
+    let Some(settings) = tray::wait_for(Duration::from_secs(3), tray::settings_window) else {
+        return Status::Failed("the second launch did not open the settings window".into());
+    };
+    let open = started.elapsed();
+    std::thread::sleep(Duration::from_secs(1));
+    let opened = probe(tray.pid(), dir).map(|v| v.0);
+    unsafe {
+        let _ = PostMessageW(Some(settings), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = tray::wait_for(Duration::from_secs(3), || {
+        tray::settings_window().is_none().then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let closed = probe(tray.pid(), dir).map(|v| v.0);
+    let (Ok(opened), Ok(closed)) = (opened, closed) else {
+        return Status::Failed("cannot read process counters with the settings window".into());
+    };
+    let kb = |b: u64| b / 1024;
+    let detail = format!(
+        "private working set {} KB (limit {} KB), own threads {threads} (limit {IDLE_THREAD_LIMIT}, {all_threads} in total), second instance exited;\n\
+         {} (budget 6); settings window opened in {} ms (limit {} ms), +{} KB open (limit {} KB), +{} KB after closing",
+        kb(memory),
+        kb(IDLE_MEMORY_LIMIT),
+        tray::startup(tray).unwrap_or_else(|e| e),
+        open.as_millis(),
+        SETTINGS_OPEN_LIMIT.as_millis(),
+        kb(opened.saturating_sub(memory)),
+        kb(SETTINGS_MEMORY_LIMIT),
+        kb(closed.saturating_sub(memory)),
+    );
+    let ok = memory <= IDLE_MEMORY_LIMIT
+        && threads <= IDLE_THREAD_LIMIT
+        && tray::startup(tray).is_ok()
+        && open <= SETTINGS_OPEN_LIMIT
+        && opened.saturating_sub(memory) <= SETTINGS_MEMORY_LIMIT
+        && closed <= memory + SETTINGS_RETURN_SLACK;
+    if ok {
+        Status::Passed(detail)
+    } else {
+        Status::Failed(detail)
+    }
+}
+
+/// Private working set, own threads and all threads of a process.
+fn probe(pid: u32, dir: &Path) -> Result<(u64, u64, u64), String> {
+    let probe = dir.join("probe.ps1");
+    std::fs::write(&probe, IDLE_PROBE).map_err(|_| "cannot write probe script".to_string())?;
     let (probe, pid) = (probe.display().to_string(), pid.to_string());
     let args = [
         "-NoProfile",
@@ -402,38 +499,11 @@ fn measure_idle(pid: u32, config: &Path) -> Status {
         "-ProcId",
         &pid,
     ];
-    let Some(text) = output("powershell", &args) else {
-        return Status::Failed("cannot read process counters".into());
-    };
+    let text = output("powershell", &args).ok_or("cannot read process counters")?;
     let mut values = text.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
-    let (Some(memory), Some(threads), Some(all_threads)) = (values.next(), values.next(), values.next()) else {
-        return Status::Failed(format!("unexpected counter output '{}'", text.trim()));
-    };
-    let mut second = match Command::new(exe_path()).arg("--config").arg(config).spawn() {
-        Ok(c) => c,
-        Err(e) => return Status::Failed(e.to_string()),
-    };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match second.try_wait() {
-            Ok(Some(s)) if s.success() => break,
-            Ok(Some(s)) => return Status::Failed(format!("second instance exited with {s}")),
-            _ if Instant::now() > deadline => {
-                let _ = second.kill();
-                return Status::Failed("second instance did not exit within 3 s".into());
-            }
-            _ => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    let detail = format!(
-        "private working set {} KB (limit {} KB), own threads {threads} (limit {IDLE_THREAD_LIMIT}, {all_threads} in total), second instance exited",
-        memory / 1024,
-        IDLE_MEMORY_LIMIT / 1024
-    );
-    if memory <= IDLE_MEMORY_LIMIT && threads <= IDLE_THREAD_LIMIT {
-        Status::Passed(detail)
-    } else {
-        Status::Failed(detail)
+    match (values.next(), values.next(), values.next()) {
+        (Some(m), Some(t), Some(a)) => Ok((m, t, a)),
+        _ => Err(format!("unexpected counter output '{}'", text.trim())),
     }
 }
 

@@ -15,15 +15,17 @@ use crate::decode;
 use crate::pattern::{self, Pattern};
 use crate::recording::{self, json_field, unescape};
 
-const SECONDS: u32 = 30;
 const FPS: u32 = 30;
 const EVERY: Duration = Duration::from_millis(1500);
 const LIT: Duration = Duration::from_millis(100);
 const LIMIT_MS: f64 = 100.0;
 const PAIR_MS: f64 = 500.0;
 const LOUD: i16 = 4000;
+/// Budget 10: from the end of recording to the saved file.
+const SAVE_LIMIT_MS: u64 = 1000;
 
-pub fn check(exe: &Path, dir: &Path) -> Status {
+/// With `microphone`, the microphone is mixed in as budget 18 asks; it hears the tones from the speakers.
+pub fn check(exe: &Path, dir: &Path, seconds: u32, microphone: bool) -> Status {
     if unsafe { waveOutGetNumDevs() } == 0 {
         return Status::Skipped("no audio output device".into());
     }
@@ -33,7 +35,8 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     let monitor = recording::primary_monitor();
     let config = dir.join("recwren.ini");
     let ini = format!(
-        "[capture]\ndesktop_taskbar=1\nsystem_audio=1\n\n[output]\nfps={FPS}\ndir={}\n",
+        "[capture]\ndesktop_taskbar=1\nsystem_audio=1\nmicrophone={}\n\n[output]\nfps={FPS}\ndir={}\n",
+        u8::from(microphone),
         dir.display()
     );
     if let Err(e) = std::fs::write(&config, ini) {
@@ -59,7 +62,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
             }
             Ok(())
         });
-        let run = recording::record(exe, &config, dir, "desktop", SECONDS);
+        let run = recording::record(exe, &config, dir, "desktop", seconds);
         done.store(true, Ordering::Release);
         (run, pulses.join().unwrap_or(Ok(())))
     });
@@ -73,7 +76,19 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         return Status::Failed(run.json);
     }
     let file = PathBuf::from(unescape(field("file").trim_matches('"')));
-    match measure(&file) {
+    let number = |key| field(key).parse::<u64>().unwrap_or(0);
+    let save_ms = (run.wall.as_millis() as u64).saturating_sub(number("duration_ms") + number("first_frame_ms"));
+    let writes = run.write_check(number("bytes"));
+    let extra = format!(
+        "\n{seconds} s, microphone {microphone}; saved {save_ms} ms after the end (limit {SAVE_LIMIT_MS} ms); {}; peak private {} MB",
+        writes.as_ref().unwrap_or_else(|e| e),
+        run.peak_private / 1024 / 1024
+    );
+    let result = measure(&file, seconds).map(|(ok, detail)| {
+        let ok = ok && save_ms <= SAVE_LIMIT_MS && writes.is_ok();
+        (ok, detail + &extra)
+    });
+    match result {
         Ok((true, detail)) => {
             let _ = std::fs::remove_file(&file);
             Status::Passed(detail)
@@ -83,7 +98,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
 }
 
 /// Whether every flash has its tone within the budget, and the numbers.
-fn measure(file: &Path) -> Result<(bool, String), String> {
+fn measure(file: &Path, seconds: u32) -> Result<(bool, String), String> {
     let mut flashes = Vec::new();
     let mut lit = false;
     decode::frames(file, |f| {
@@ -118,7 +133,7 @@ fn measure(file: &Path) -> Result<(bool, String), String> {
                 .min_by(|a, b| a.abs().total_cmp(&b.abs()))
         })
         .collect();
-    let expected = ((f64::from(SECONDS) - 3.0) / EVERY.as_secs_f64()) as usize;
+    let expected = ((f64::from(seconds) - 3.0) / EVERY.as_secs_f64()) as usize;
     let worst = offsets.iter().fold(0.0f64, |w, d| w.max(d.abs()));
     let mean = offsets.iter().sum::<f64>() / offsets.len().max(1) as f64;
     let first = offsets.first().copied().unwrap_or(0.0);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-use windows::Win32::System::Threading::GetProcessTimes;
+use windows::Win32::System::Threading::{GetProcessIoCounters, GetProcessTimes, IO_COUNTERS};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VIRTUAL_KEY, VK_A, VK_CONTROL,
@@ -28,6 +28,8 @@ const SECONDS: u32 = 10;
 const FPS: u32 = 30;
 const PRIVATE_LIMIT: u64 = 80 * 1024 * 1024;
 const COLOR_TOLERANCE: i32 = 24;
+/// Budget 21: bytes written may exceed the file by 1%.
+const WRITE_OVERHEAD_PERCENT: u64 = 1;
 
 /// Prints "<peak private working set> <peak dedicated GPU memory>" of a process while it runs, sampled
 /// about once a second; the GPU value is 0 when the counters do not exist.
@@ -47,10 +49,28 @@ while (Get-Process -Id $ProcId -ErrorAction SilentlyContinue) {
 
 pub(crate) struct Run {
     pub json: String,
-    peak_private: u64,
+    pub peak_private: u64,
     cpu: Duration,
-    wall: Duration,
+    pub wall: Duration,
     gpu_dedicated: Option<u64>,
+    /// Bytes the process wrote, not counting the JSON it printed.
+    pub written: u64,
+}
+
+impl Run {
+    /// Budget 21, given the size of the saved file.
+    pub fn write_check(&self, file_bytes: u64) -> Result<String, String> {
+        let detail = format!(
+            "wrote {} KB for a {} KB file (limit +{WRITE_OVERHEAD_PERCENT}%)",
+            self.written / 1024,
+            file_bytes / 1024
+        );
+        if self.written * 100 <= file_bytes * (100 + WRITE_OVERHEAD_PERCENT) {
+            Ok(detail)
+        } else {
+            Err(detail)
+        }
+    }
 }
 
 pub fn check(exe: &Path, dir: &Path) -> Status {
@@ -87,6 +107,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         Err(e) => return Status::Failed(format!("decode failed: {e}")),
     };
     let frames: u64 = field("frames").parse().unwrap_or(0);
+    let writes = run.write_check(field("bytes").parse().unwrap_or(0));
     let dropped: u64 = field("dropped").parse().unwrap_or(0);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     let cpu_pct = run.cpu.as_secs_f64() / run.wall.as_secs_f64() / threads * 100.0;
@@ -96,7 +117,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     let detail = format!(
         "{}x{} @{FPS} for {} ms, {} frames, {} dropped, {} KB, first frame {} ms,\nencoder {} (hardware {}), adapter {},\n\
          peak private {} MB, CPU {cpu_pct:.1}% of all cores, GPU dedicated {gpu},\n\
-         decoded {} frames, {} unreadable, {} repeated, {} backwards, max colour error {}, {} with screen signals",
+         decoded {} frames, {} unreadable, {} repeated, {} backwards, max colour error {}, {} with screen signals,\n{}",
         analysis.size.0,
         analysis.size.1,
         field("duration_ms"),
@@ -114,6 +135,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         analysis.backwards,
         analysis.max_color_error,
         analysis.signals,
+        writes.as_ref().unwrap_or_else(|e| e),
     );
     let mut failures = Vec::new();
     if analysis.size != size {
@@ -139,6 +161,9 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     }
     if dropped * 200 > frames + dropped {
         failures.push("more than 0.5% dropped frames (budget 15)".into());
+    }
+    if writes.is_err() {
+        failures.push("more written to disk than the file (budget 21)".into());
     }
     if run.peak_private > PRIVATE_LIMIT {
         failures.push("peak private memory over 80 MB (budget 11)".into());
@@ -211,15 +236,18 @@ pub(crate) fn record(exe: &Path, config: &Path, dir: &Path, mode: &str, seconds:
         }
     }
     let wall = started.elapsed();
-    let cpu = unsafe {
+    let (cpu, written) = unsafe {
         let (mut created, mut exited, mut kernel, mut user) = Default::default();
         let _ = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
-        filetime(kernel) + filetime(user)
+        let mut io = IO_COUNTERS::default();
+        let _ = GetProcessIoCounters(handle, &mut io);
+        (filetime(kernel) + filetime(user), io.WriteTransferCount)
     };
     let mut json = String::new();
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut json);
     }
+    let written = written.saturating_sub(json.len() as u64);
     let peaks: Vec<u64> = sampler
         .and_then(|p| p.wait_with_output().ok())
         .map(|o| {
@@ -238,10 +266,11 @@ pub(crate) fn record(exe: &Path, config: &Path, dir: &Path, mode: &str, seconds:
         cpu,
         wall,
         gpu_dedicated,
+        written,
     })
 }
 
-fn filetime(t: FILETIME) -> Duration {
+pub(crate) fn filetime(t: FILETIME) -> Duration {
     Duration::from_nanos(((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) * 100)
 }
 
@@ -590,7 +619,7 @@ fn region_video(json: &str) -> Result<String, String> {
     Ok(detail)
 }
 
-fn click(at: (i32, i32)) {
+pub(crate) fn click(at: (i32, i32)) {
     unsafe {
         let _ = SetCursorPos(at.0, at.1);
         mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
@@ -614,7 +643,7 @@ fn drag(from: (i32, i32), to: (i32, i32)) {
     std::thread::sleep(Duration::from_millis(200));
 }
 
-fn key(vk: VIRTUAL_KEY) {
+pub(crate) fn key(vk: VIRTUAL_KEY) {
     unsafe {
         keybd_event(vk.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);

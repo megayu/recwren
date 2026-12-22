@@ -14,6 +14,8 @@ Rust + windows-rs only. Windows 10 2004+ x64.
 
 - `cargo xtask verify`: fast layer (fmt, clippy, dependency allowlist, tests, release exe size). Run before every commit.
 - `cargo xtask verify --real`: real layer; needs an interactive desktop and, for final numbers, the user's machine.
+- `cargo xtask verify --real --long`: adds the 10-minute audio sync and idle runs; run before a release.
+- `cargo xtask dist`: builds the release exe once into `target/dist/<version>/` with its SHA-256. Release checks run on that file with `--exe`, and that same file is published.
 - `cargo xtask verify --plan` shows whether the change requires the real layer; `cargo xtask doctor` checks the toolchain.
 
 Report required layers that did not run as not run, never as passed.
