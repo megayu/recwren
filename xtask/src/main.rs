@@ -10,6 +10,34 @@ const IDLE_MEMORY_LIMIT: u64 = 8 * 1024 * 1024;
 const IDLE_THREAD_LIMIT: u64 = 4;
 const MIN_OS_BUILD: u32 = 19041;
 
+/// Prints "<private working set bytes> <own threads> <all threads>". Budget 5 counts only threads whose
+/// Win32 start address lies in recwren.exe; thread-pool workers of system DLLs and injected threads do not count.
+const IDLE_PROBE: &str = r#"param([int]$ProcId)
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class Th {
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(int access, bool inherit, int id);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationThread(IntPtr h, int cls, out IntPtr info, int len, IntPtr ret);
+    public static long Start(int tid) {
+        IntPtr h = OpenThread(0x40, false, tid);
+        if (h == IntPtr.Zero) return -1;
+        IntPtr a;
+        int s = NtQueryInformationThread(h, 9, out a, IntPtr.Size, IntPtr.Zero);
+        CloseHandle(h);
+        return s == 0 ? a.ToInt64() : -2;
+    }
+}
+"@
+$g = Get-Process -Id $ProcId
+$b = [int64]$g.MainModule.BaseAddress
+$e = $b + $g.MainModule.ModuleMemorySize
+$own = @($g.Threads | Where-Object { $a = [Th]::Start($_.Id); $a -ge $b -and $a -lt $e }).Count
+$p = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess=$ProcId"
+[string]$p.WorkingSetPrivate + ' ' + $own + ' ' + $g.Threads.Count
+"#;
+
 /// Allowed direct dependencies per workspace package (check C19).
 const DEPENDENCY_ALLOWLIST: &[(&str, &[&str])] = &[
     ("recwren-core", &[]),
@@ -320,18 +348,29 @@ fn measure_idle(pid: u32, config: &Path) -> Status {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    let script = format!(
-        "$p=Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter 'IDProcess={pid}'; \"$($p.WorkingSetPrivate) $((Get-Process -Id {pid}).Threads.Count)\""
-    );
-    let Some(text) = output("powershell", &["-NoProfile", "-Command", &script]) else {
+    let probe = config.with_file_name("probe.ps1");
+    if std::fs::write(&probe, IDLE_PROBE).is_err() {
+        return Status::Failed("cannot write probe script".into());
+    }
+    let (probe, pid) = (probe.display().to_string(), pid.to_string());
+    let args = [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &probe,
+        "-ProcId",
+        &pid,
+    ];
+    let Some(text) = output("powershell", &args) else {
         return Status::Failed("cannot read process counters".into());
     };
     let mut values = text.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
-    let (Some(memory), Some(threads)) = (values.next(), values.next()) else {
+    let (Some(memory), Some(threads), Some(all_threads)) = (values.next(), values.next(), values.next()) else {
         return Status::Failed(format!("unexpected counter output '{}'", text.trim()));
     };
     let detail = format!(
-        "private working set {} KB (limit {} KB), threads {threads} (limit {IDLE_THREAD_LIMIT}), second instance exited",
+        "private working set {} KB (limit {} KB), own threads {threads} (limit {IDLE_THREAD_LIMIT}, {all_threads} in total), second instance exited",
         memory / 1024,
         IDLE_MEMORY_LIMIT / 1024
     );
