@@ -19,9 +19,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(gpu: &Gpu, monitor: HMONITOR) -> Result<Capture> {
+    /// The capture item for `monitor`; needs no graphics device, so it can be made while one is created.
+    pub fn item(monitor: HMONITOR) -> Result<GraphicsCaptureItem> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+        unsafe { interop.CreateForMonitor(monitor) }
+    }
+
+    pub fn start(gpu: &Gpu, item: &GraphicsCaptureItem) -> Result<Capture> {
         let item_size = item.Size()?;
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
@@ -31,7 +35,7 @@ impl Capture {
             2,
             item_size,
         )?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let session = pool.CreateCaptureSession(item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
         // Windows 11 only; Windows 10 always shows its yellow border.
         let _ = session.SetIsBorderRequired(false);

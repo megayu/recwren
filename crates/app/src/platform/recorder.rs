@@ -1,8 +1,8 @@
 //! The video thread: capture, convert and encode at a fixed frame rate until stopped.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use recwren_core::encode_params::{Quality, bitrate, output_size};
 use recwren_core::geometry::{Rect, letterbox};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11VideoProcessorOutputView};
-use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateMutexW, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
     TIMER_ALL_ACCESS, WaitForSingleObject,
@@ -105,14 +106,18 @@ fn run(request: &Request, stop: &AtomicBool) -> Outcome {
     };
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     }
+    // Media Foundation is started once and never shut down: MFShutdown after a recording made the
+    // process crash moments later with the NVIDIA H.264 encoder.
+    static MF_STARTED: Once = Once::new();
+    MF_STARTED.call_once(|| unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    });
     if let Err(e) = record(request, stop, &mut out) {
         out.end = End::Failed;
         out.error = Some(e);
     }
     unsafe {
-        let _ = MFShutdown();
         RoUninitialize();
     }
     out
@@ -134,9 +139,16 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     if output::free_space(&request.dir).is_some_and(|free| free < disk::MIN_FREE_TO_START) {
         return Err("less than 1 GB is free on the output drive".into());
     }
+    // The capture item does not need the device; making both at once shortens the start.
+    let monitor = request.monitor.handle.0 as isize;
+    let item = std::thread::spawn(move || Capture::item(HMONITOR(monitor as _)));
     let gpu = d3d::device_for_monitor(request.monitor.handle).map_err(fail("graphics device"))?;
     out.adapter = gpu.adapter.clone();
-    let capture = Capture::start(&gpu, request.monitor.handle).map_err(fail("screen capture"))?;
+    let item = item
+        .join()
+        .map_err(|_| "the capture thread crashed".to_string())?
+        .map_err(fail("screen capture"))?;
+    let capture = Capture::start(&gpu, &item).map_err(fail("screen capture"))?;
     let (m, a) = (request.monitor.rect, request.area);
     let crop = Rect::new(
         (a.left - m.left).max(0),
