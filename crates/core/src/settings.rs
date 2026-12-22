@@ -2,6 +2,7 @@
 
 use crate::encode_params::Quality;
 use crate::hotkey::{Action, Hotkey};
+use crate::lang::Lang;
 
 pub const VERSION: u32 = 1;
 
@@ -93,6 +94,8 @@ pub struct Settings {
     pub fps: u32,
     /// Empty means the default folder (Videos\Recwren).
     pub dir: String,
+    /// None follows the Windows display language. Read at startup only.
+    pub lang: Option<Lang>,
     pub last_region: String,
 }
 
@@ -117,6 +120,7 @@ impl Default for Settings {
             quality: Quality::Balanced,
             fps: 30,
             dir: String::new(),
+            lang: None,
             last_region: String::new(),
         }
     }
@@ -130,6 +134,7 @@ pub struct Loaded {
 }
 
 pub fn parse(text: &str) -> Loaded {
+    let text = without_bom(text);
     let mut s = Settings::default();
     let mut newer_version = false;
     let mut section = String::new();
@@ -209,6 +214,14 @@ pub fn parse(text: &str) -> Loaded {
             }
             ("output", "fps") => s.fps = if value == "60" { 60 } else { 30 },
             ("output", "dir") => s.dir = value.to_string(),
+            ("ui", "lang") => {
+                s.lang = match value {
+                    "auto" => None,
+                    "zh" => Some(Lang::Zh),
+                    "en" => Some(Lang::En),
+                    _ => s.lang,
+                }
+            }
             ("state", "last_region") => s.last_region = value.to_string(),
             _ => {}
         }
@@ -222,6 +235,11 @@ pub fn parse(text: &str) -> Loaded {
 fn color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
     u32::from_str_radix(hex, 16).ok()
+}
+
+/// Notepad may save UTF-8 with a byte order mark.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Every persisted value as `(section, key, value)`, in INI v1 order.
@@ -247,6 +265,11 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
         Quality::Balanced => "balanced",
         Quality::Small => "small",
     };
+    let lang = match s.lang {
+        None => "auto",
+        Some(Lang::Zh) => "zh",
+        Some(Lang::En) => "en",
+    };
     out.extend([
         ("capture", "desktop_taskbar", flag(s.desktop_taskbar)),
         ("capture", "system_audio", flag(s.system_audio)),
@@ -265,6 +288,7 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
         ("output", "quality", quality.to_string()),
         ("output", "fps", s.fps.to_string()),
         ("output", "dir", s.dir.clone()),
+        ("ui", "lang", lang.to_string()),
         ("state", "last_region", s.last_region.clone()),
     ]);
     out
@@ -272,9 +296,11 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
 
 /// `text` with every value of `s` written in, keeping comments and unknown keys.
 pub fn render(text: &str, s: &Settings) -> String {
-    entries(s).iter().fold(text.to_string(), |text, (section, key, value)| {
-        set_value(&text, section, key, value)
-    })
+    entries(s)
+        .iter()
+        .fold(without_bom(text).to_string(), |text, (section, key, value)| {
+            set_value(&text, section, key, value)
+        })
 }
 
 /// `text` with `key` in `[section]` set to `value`, keeping every other line as it is.
@@ -338,7 +364,7 @@ mod tests {
         );
         let text = "[meta]\nversion=1\n\n[hotkeys]\ndesktop=Ctrl+Shift+F9\nwindow=nonsense\n\n[capture]\ndesktop_taskbar=1\n\
                     microphone=yes\n\n[keys]\nanchor=top-right\nmargin_pct=99\nsize=l\ntheme=yellow\nmax=12\nlinger_ms=100\n\n\
-                    [output]\nquality=small\nfps=60\ndir=D:/Videos\nunknown=1\n\n[future]\nkey=value\n";
+                    [output]\nquality=small\nfps=60\ndir=D:/Videos\nunknown=1\n\n[ui]\nlang=en\n\n[future]\nkey=value\n";
         let loaded = parse(text);
         let s = &loaded.settings;
         let defaults = Settings::default();
@@ -355,6 +381,7 @@ mod tests {
         );
         assert_eq!(s.keys_linger_ms, defaults.keys_linger_ms);
         assert_eq!((s.quality, s.fps, s.dir.as_str()), (Quality::Small, 60, "D:/Videos"));
+        assert_eq!(s.lang, Some(Lang::En));
         assert!(parse("[meta]\nversion=2\n").newer_version);
     }
 
@@ -385,6 +412,10 @@ key=value
 "
         ));
         assert_eq!(render(&text, &s), text);
+        assert_eq!(
+            render("\u{feff}[meta]\nversion=1\n", &s),
+            render("[meta]\nversion=1\n", &s)
+        );
     }
 
     #[test]

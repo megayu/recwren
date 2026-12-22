@@ -76,7 +76,9 @@ pub fn run(config_file: Option<&str>) -> i32 {
         let loaded = config::load(config_file);
         let settings = loaded.settings;
         STATE.set(Some(State {
-            lang: Lang::from_langid(GetUserDefaultUILanguage()),
+            lang: settings
+                .lang
+                .unwrap_or_else(|| Lang::from_langid(GetUserDefaultUILanguage())),
             window: HWND::default(),
             hotkeys_ok: [false; 3],
             banner: if loaded.newer_version {

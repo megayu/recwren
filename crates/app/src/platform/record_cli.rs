@@ -12,7 +12,9 @@ use super::{config, pick_region, request_for};
 
 pub fn run(mode: Mode, seconds: u32, config_file: Option<&str>, json: bool) -> i32 {
     let mut settings = config::load(config_file).settings;
-    let lang = Lang::from_langid(unsafe { GetUserDefaultUILanguage() });
+    let lang = settings
+        .lang
+        .unwrap_or_else(|| Lang::from_langid(unsafe { GetUserDefaultUILanguage() }));
     let region = if mode == Mode::Region {
         let Some(area) = pick_region(&mut settings, config_file, lang) else {
             eprintln!("recwren: region selection cancelled");
