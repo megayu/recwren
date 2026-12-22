@@ -584,7 +584,6 @@ unsafe fn create() {
             let class = WNDCLASSW {
                 lpfnWndProc: proc,
                 hInstance: instance.into(),
-                hIcon: LoadIconW(Some(instance.into()), super::icon::resource(super::icon::APP)).unwrap_or_default(),
                 hCursor: cursor,
                 hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
                 lpszClassName: name,
@@ -620,6 +619,7 @@ unsafe fn create() {
             return;
         };
         WINDOW.set(Some(window));
+        super::icon::set_window_icons(window, true);
         let specs = build(lang);
         let mut controls = Vec::with_capacity(specs.len());
         for spec in &specs {
@@ -1515,6 +1515,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                super::icon::set_window_icons(window, true);
                 layout();
                 LRESULT(0)
             }
@@ -1529,6 +1530,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(window), TIMER_PREVIEW);
+                super::icon::set_window_icons(window, false);
                 WINDOW.set(None);
                 if let Some(u) = UI.take() {
                     for object in [

@@ -201,7 +201,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                set_icon(window, state(|s| s.since.is_some()).unwrap_or_default());
+                LRESULT(0)
+            }
             m if Some(m) == state(|s| s.taskbar_created) => {
+                set_icon(window, state(|s| s.since.is_some()).unwrap_or_default());
                 add_tray_icon(window);
                 LRESULT(0)
             }
