@@ -350,16 +350,33 @@ fn check_hotkeys() -> Status {
 /// Budgets 2 and 5, plus single instance: a second launch exits and leaves one process.
 fn check_idle() -> Status {
     let config = temp_dir("idle").join("recwren.ini");
+    // An existing INI skips the first-run settings window, so the tray alone is measured.
+    if std::fs::write(
+        &config,
+        "[meta]
+version=1
+",
+    )
+    .is_err()
+    {
+        return Status::Failed("cannot write the INI".into());
+    }
     let Ok(mut tray) = Command::new(exe_path()).arg("--config").arg(&config).spawn() else {
         return Status::Failed("cannot start recwren.exe".into());
     };
     let result = measure_idle(tray.id(), &config);
-    let _ = Command::new("taskkill")
-        .args(["/PID", &tray.id().to_string()])
-        .stdout(Stdio::null())
-        .status();
+    // The second launch opened the settings; taskkill closes visible windows first, so ask again.
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut asked = Instant::now() - Duration::from_secs(1);
     while Instant::now() < deadline {
+        if asked.elapsed() >= Duration::from_secs(1) {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &tray.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            asked = Instant::now();
+        }
         if let Ok(Some(_)) = tray.try_wait() {
             return result;
         }
@@ -371,22 +388,6 @@ fn check_idle() -> Status {
 
 fn measure_idle(pid: u32, config: &Path) -> Status {
     std::thread::sleep(Duration::from_secs(10));
-    let mut second = match Command::new(exe_path()).arg("--config").arg(config).spawn() {
-        Ok(c) => c,
-        Err(e) => return Status::Failed(e.to_string()),
-    };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match second.try_wait() {
-            Ok(Some(s)) if s.success() => break,
-            Ok(Some(s)) => return Status::Failed(format!("second instance exited with {s}")),
-            _ if Instant::now() > deadline => {
-                let _ = second.kill();
-                return Status::Failed("second instance did not exit within 3 s".into());
-            }
-            _ => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
     let probe = config.with_file_name("probe.ps1");
     if std::fs::write(&probe, IDLE_PROBE).is_err() {
         return Status::Failed("cannot write probe script".into());
@@ -408,6 +409,22 @@ fn measure_idle(pid: u32, config: &Path) -> Status {
     let (Some(memory), Some(threads), Some(all_threads)) = (values.next(), values.next(), values.next()) else {
         return Status::Failed(format!("unexpected counter output '{}'", text.trim()));
     };
+    let mut second = match Command::new(exe_path()).arg("--config").arg(config).spawn() {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e.to_string()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match second.try_wait() {
+            Ok(Some(s)) if s.success() => break,
+            Ok(Some(s)) => return Status::Failed(format!("second instance exited with {s}")),
+            _ if Instant::now() > deadline => {
+                let _ = second.kill();
+                return Status::Failed("second instance did not exit within 3 s".into());
+            }
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
     let detail = format!(
         "private working set {} KB (limit {} KB), own threads {threads} (limit {IDLE_THREAD_LIMIT}, {all_threads} in total), second instance exited",
         memory / 1024,
