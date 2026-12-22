@@ -215,6 +215,7 @@ fn verify(real: bool) -> ExitCode {
                 "region recording",
                 recording::check_region(&exe_path(), &temp_dir("region")),
             );
+            report.add("overlay", recording::check_overlay(&exe_path(), &temp_dir("overlay")));
         }
     } else {
         let status = match real_reason() {

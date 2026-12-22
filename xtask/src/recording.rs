@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, M
 use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VIRTUAL_KEY, VK_ESCAPE, VK_MENU,
-    VK_RETURN, keybd_event, mouse_event,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VIRTUAL_KEY, VK_A, VK_CONTROL,
+    VK_ESCAPE, VK_MENU, VK_RETURN, VK_W, keybd_event, mouse_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MoveWindow, SW_MINIMIZE, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
@@ -430,7 +430,8 @@ fn look(f: &decode::Frame) -> (Look, Option<u32>) {
         (u32::from(r) + u32::from(g) + u32::from(b)) / 3
     };
     let background = |p| (40..90).contains(&level(p));
-    let probes = [(5, 5), (400, 300), (795, 595), (5, 595), (795, 5), (200, 300)];
+    // The middle band holds the "window minimized" note.
+    let probes = [(5, 5), (400, 150), (795, 595), (5, 595), (795, 5), (200, 450)];
     if probes.iter().all(|&p| level(p) < 25) {
         return (Look::Black, None);
     }
@@ -602,4 +603,121 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 
 fn unescape(s: &str) -> String {
     s.replace("\u{5c}\u{5c}", "\u{5c}").replace("\u{5c}\"", "\"")
+}
+
+/// Frames the key bar or a click ripple may lag behind the screen content (budget: within 2 frames).
+const OVERLAY_LAG: i64 = 2;
+
+/// M4: a hotkey stays out of the key bar, and a key press and a click show up in the video no later
+/// than two frames after the screen content of the same moment.
+pub fn check_overlay(exe: &Path, dir: &Path) -> Status {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let monitor = primary_monitor();
+    let config = match write_config(dir) {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e),
+    };
+    let center = ((monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2);
+    unsafe {
+        let _ = SetCursorPos(monitor.left + 5, monitor.top + 5);
+    }
+    let pattern = Pattern::show(monitor);
+    std::thread::sleep(Duration::from_millis(500));
+    let inputs = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let hotkey = pattern::counter();
+        unsafe {
+            for vk in [VK_CONTROL, VK_MENU, VK_W] {
+                keybd_event(vk.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            }
+            for vk in [VK_W, VK_MENU, VK_CONTROL] {
+                keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let pressed = pattern::counter();
+        key(VK_A);
+        std::thread::sleep(Duration::from_millis(700));
+        let clicked = pattern::counter();
+        click(center);
+        (hotkey, pressed, clicked)
+    });
+    let run = record(exe, &config, dir, "desktop", 4);
+    let marks = inputs.join();
+    drop(pattern);
+    let (run, (hotkey, pressed, clicked)) = match (run, marks) {
+        (Ok(run), Ok(marks)) => (run, marks),
+        (Err(e), _) => return Status::Failed(e),
+        (_, Err(_)) => return Status::Failed("input thread panicked".into()),
+    };
+    let file = match json_field(&run.json, "file").filter(|f| *f != "null") {
+        Some(f) => PathBuf::from(unescape(f.trim_matches('"'))),
+        None => return Status::Failed(run.json),
+    };
+    // Per frame: pattern counter, dark key bar pixels in the bottom third, blue ripple pixels.
+    let mut frames = Vec::new();
+    let decoded = decode::frames(&file, |f| {
+        let level = |(x, y): (i32, i32)| {
+            let (r, g, b) = f.pixel(x, y);
+            (u32::from(r) + u32::from(g) + u32::from(b)) / 3
+        };
+        let (w, h) = (f.width as i32, f.height as i32);
+        let mut bar = 0;
+        for y in (h * 2 / 3..h).step_by(4) {
+            for x in (0..w).step_by(4) {
+                bar += u32::from(level((x, y)) < 40);
+            }
+        }
+        let (cx, cy) = (center.0 - monitor.left, center.1 - monitor.top);
+        let mut ripple = 0;
+        for y in (cy - 60..cy + 60).step_by(2) {
+            for x in (cx - 60..cx + 60).step_by(2) {
+                let (r, _, b) = f.pixel(x, y);
+                ripple += u32::from(i32::from(b) - i32::from(r) > 60);
+            }
+        }
+        frames.push((barcode(level), bar > 20, ripple > 5));
+    });
+    let _ = std::fs::remove_file(&file);
+    if let Err(e) = decoded {
+        return Status::Failed(format!("decode failed: {e}"));
+    }
+    let reached = |mark: u32| frames.iter().position(|f| f.0.is_some_and(|v| v >= mark));
+    let first = |from: usize, seen: fn(&(Option<u32>, bool, bool)) -> bool| {
+        frames.iter().skip(from).position(seen).map(|i| i + from)
+    };
+    let (Some(hot), Some(key_at), Some(click_at)) = (reached(hotkey), reached(pressed), reached(clicked)) else {
+        return Status::Failed("the video does not reach the input moments".into());
+    };
+    let mut failures = Vec::new();
+    // The overlay uses input up to the moment a frame is composed, so it may lead the captured screen.
+    if frames[hot..key_at.saturating_sub(OVERLAY_LAG as usize)]
+        .iter()
+        .any(|f| f.1)
+    {
+        failures.push("the recording hotkey appeared in the key bar".to_string());
+    }
+    let key_lag = first(key_at.saturating_sub(OVERLAY_LAG as usize), |f| f.1).map(|i| i as i64 - key_at as i64);
+    let click_lag = first(key_at, |f| f.2).map(|i| i as i64 - click_at as i64);
+    for (what, lag) in [("key", key_lag), ("click", click_lag)] {
+        match lag {
+            None => failures.push(format!("the {what} never appeared")),
+            Some(l) if l > OVERLAY_LAG => failures.push(format!("the {what} appeared {l} frames late")),
+            Some(_) => {}
+        }
+    }
+    let show = |lag: Option<i64>| lag.map_or("never".to_string(), |l| format!("{l} frames"));
+    let detail = format!(
+        "hotkey hidden over {} frames; key after {}; click after {}",
+        key_at - hot,
+        show(key_lag),
+        show(click_lag)
+    );
+    if failures.is_empty() {
+        Status::Passed(detail)
+    } else {
+        Status::Failed(format!("{}: {detail}", failures.join("; ")))
+    }
 }

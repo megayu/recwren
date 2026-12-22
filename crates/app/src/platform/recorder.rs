@@ -24,8 +24,10 @@ use windows::core::w;
 use super::capture::Capture;
 use super::d3d::{self, Gpu};
 use super::encode::Encoder;
+use super::input::{self, Hooks};
 use super::monitor::Monitor;
 use super::output;
+use super::overlay::{self, Overlay, Planes, Prepared};
 use super::video::{self, Converter};
 use super::window::{Seen, Window};
 
@@ -45,6 +47,7 @@ pub struct Request {
     pub label: String,
     pub max_duration: Option<Duration>,
     pub requested_at: Instant,
+    pub overlay: overlay::Options,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -140,6 +143,7 @@ struct Slot {
     texture: ID3D11Texture2D,
     view: ID3D11VideoProcessorOutputView,
     free: Arc<AtomicBool>,
+    planes: Option<Planes>,
 }
 
 /// The monitor being captured; replaced when a recorded window moves to another monitor.
@@ -206,6 +210,9 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     if bounds.width() < 2 || bounds.height() < 2 {
         return Err("the area to record is empty".into());
     }
+    let options = &request.overlay;
+    let wants_overlay = options.keys || options.clicks || matches!(request.target, Target::Window(_));
+    let _hooks = Hooks::start(options.keys, options.clicks);
     // The capture item does not need the device; making both at once shortens the start.
     let handle = monitor.handle.0 as isize;
     let item = std::thread::spawn(move || Capture::item(HMONITOR(handle as _)));
@@ -226,6 +233,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
                 texture,
                 view,
                 free: Arc::new(AtomicBool::new(true)),
+                planes: None,
             })
         })
         .collect::<windows::core::Result<Vec<_>>>()
@@ -248,7 +256,17 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     };
     out.encoder = encoder.info.name.clone();
     out.hardware = encoder.info.hardware;
-    let looped = encode_loop(request, stop, out, &gpu, &mut source, &mut slots, &encoder, size);
+    let looped = encode_loop(
+        request,
+        stop,
+        out,
+        &gpu,
+        &mut source,
+        &mut slots,
+        &encoder,
+        size,
+        wants_overlay,
+    );
     if let Err(e) = encoder.finish() {
         let _ = std::fs::remove_file(&part);
         return Err(looped.err().unwrap_or_else(|| fail("saving the video")(e)));
@@ -268,7 +286,9 @@ fn follow(
     source: &mut Source,
     slots: &mut [Slot],
     size: Size,
+    placement: &mut Option<Placement>,
 ) -> Result<Option<bool>, String> {
+    *placement = None;
     let (bounds, monitor) = match view(request) {
         View::Closed => return Ok(None),
         View::Blank => return Ok(Some(true)),
@@ -287,10 +307,54 @@ fn follow(
     Ok(Some(match source.place(bounds, size) {
         Some((crop, dest)) => {
             source.converter.set_rects(crop, dest);
+            *placement = Some(Placement {
+                monitor: source.monitor.rect,
+                crop,
+                dest,
+            });
             false
         }
         None => true,
     }))
+}
+
+/// Where this frame's picture comes from and lands, to place clicks in the frame.
+#[derive(Clone, Copy)]
+struct Placement {
+    monitor: Rect,
+    crop: Rect,
+    dest: Rect,
+}
+
+impl Placement {
+    fn to_frame(self, x: i32, y: i32) -> Option<(f32, f32)> {
+        let (x, y) = (x - self.monitor.left, y - self.monitor.top);
+        let c = self.crop;
+        if x < c.left || x >= c.right || y < c.top || y >= c.bottom {
+            return None;
+        }
+        let d = self.dest;
+        Some((
+            d.left as f32 + (x - c.left) as f32 * d.width() as f32 / c.width() as f32,
+            d.top as f32 + (y - c.top) as f32 * d.height() as f32 / c.height() as f32,
+        ))
+    }
+}
+
+fn start_overlay(
+    request: &Request,
+    gpu: &Gpu,
+    slots: &mut [Slot],
+    size: Size,
+    start: Instant,
+    prepared: JoinHandle<Option<Prepared>>,
+) -> Option<Overlay> {
+    let prepared = prepared.join().ok()??;
+    let overlay = Overlay::new(gpu, prepared, request.overlay.clone(), size, start).ok()?;
+    for slot in slots.iter_mut() {
+        slot.planes = Some(overlay::planes(gpu, &slot.texture).ok()?);
+    }
+    Some(overlay)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,6 +367,7 @@ fn encode_loop(
     slots: &mut [Slot],
     encoder: &Encoder,
     size: Size,
+    wants_overlay: bool,
 ) -> Result<(), String> {
     let timer = Timer::new()?;
     let fps = u64::from(request.fps);
@@ -323,16 +388,26 @@ fn encode_loop(
     }
     out.first_frame_ms = request.requested_at.elapsed().as_millis() as u64;
     let start = Instant::now();
+    // Preparing the overlay competes with starting the capture and the encoder, so it waits for the
+    // first frame and never blocks the loop.
+    let mut preparing = wants_overlay.then(|| std::thread::spawn(overlay::prepare));
     let mut last_disk_check = start;
     let mut tick = 0;
+    let mut placement = None;
+    let mut overlay = None;
     loop {
+        if preparing.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(prepared) = preparing.take()
+        {
+            overlay = start_overlay(request, gpu, slots, size, start, prepared);
+        }
         // Ticks the loop missed because it was late are dropped frames.
         let due = start.elapsed().as_nanos() as u64 * fps / 1_000_000_000;
         if due > tick {
             out.dropped += due - tick;
             tick = due;
         }
-        let Some(blank) = follow(request, gpu, source, slots, size)? else {
+        let Some(blank) = follow(request, gpu, source, slots, size, &mut placement)? else {
             out.end = End::WindowClosed;
             return Ok(());
         };
@@ -348,6 +423,13 @@ fn encode_loop(
                     .converter
                     .convert(&slot.view, blank)
                     .map_err(fail("video processor"))?;
+                if let (Some(overlay), Some(planes)) = (overlay.as_mut(), slot.planes.as_ref()) {
+                    let now = Instant::now();
+                    input::drain(now, |event| {
+                        overlay.event(event, |x, y| placement.and_then(|p| p.to_frame(x, y)))
+                    });
+                    let _ = overlay.draw(gpu, planes, now, blank);
+                }
                 let time = time_of(tick);
                 encoder
                     .write(&slot.texture, time, time_of(tick + 1) - time, &slot.free)

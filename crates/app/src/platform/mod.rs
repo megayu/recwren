@@ -5,8 +5,10 @@ mod d3d;
 mod encode;
 pub mod hotkey;
 mod icon;
+mod input;
 mod monitor;
 mod output;
+mod overlay;
 pub mod record_cli;
 mod recorder;
 mod region_picker;
@@ -71,6 +73,18 @@ fn request_for(
         label,
         max_duration: None,
         requested_at,
+        overlay: overlay::Options {
+            keys: settings.keys_enabled,
+            clicks: settings.click_ripple,
+            anchor: settings.keys_anchor,
+            margin_pct: settings.keys_margin_pct,
+            size: settings.keys_size,
+            theme: settings.keys_theme,
+            max: settings.keys_max,
+            linger_ms: settings.keys_linger_ms,
+            hotkeys: settings.hotkeys.to_vec(),
+            minimized_text: lang.pick("窗口已最小化", "Window minimized").to_string(),
+        },
     })
 }
 

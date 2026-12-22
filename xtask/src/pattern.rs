@@ -36,6 +36,11 @@ pub fn patch_center(index: usize) -> (i32, i32) {
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// The frame counter the pattern shows now, or shows next.
+pub fn counter() -> u32 {
+    COUNTER.load(Ordering::Relaxed)
+}
+
 pub struct Pattern {
     window: isize,
     thread: Option<JoinHandle<()>>,
