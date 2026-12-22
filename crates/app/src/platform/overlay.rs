@@ -405,7 +405,19 @@ pub struct Options {
     pub minimized_text: String,
 }
 
-const RIPPLE_MS: u64 = 300;
+pub const RIPPLE_MS: u64 = 300;
+
+/// A click ring `progress` (0 to 1) into its life, for keycaps `cap` pixels high: radius, stroke width,
+/// colour and opacity. Shared with the settings preview.
+pub fn ripple(progress: f32, cap: f32, right: bool) -> (f32, f32, [f32; 3], f32) {
+    let color = if right { [1.0, 0.55, 0.1] } else { [0.15, 0.55, 1.0] };
+    (
+        cap * 0.45 * (0.4 + 0.6 * progress),
+        (cap / 18.0).max(2.0),
+        color,
+        0.8 * (1.0 - progress),
+    )
+}
 const RIPPLE_LIMIT: usize = 16;
 
 struct Ripple {
@@ -510,12 +522,8 @@ impl Overlay {
             });
         }
         for r in &self.ripples {
-            let p = (now - r.at) as f32 / RIPPLE_MS as f32;
-            let radius = cap as f32 * 0.45;
-            let half = radius + 2.0;
-            let width = (cap as f32 / 36.0).max(1.0);
-            let a = 0.8 * (1.0 - p);
-            let c = if r.right { [1.0, 0.55, 0.1] } else { [0.15, 0.55, 1.0] };
+            let (radius, stroke, c, a) = ripple((now - r.at) as f32 / RIPPLE_MS as f32, cap as f32, r.right);
+            let half = ripple(1.0, cap as f32, r.right).0 + 2.0;
             quads.push(Quad {
                 rect: Rect::new(
                     (r.x - half) as i32,
@@ -524,7 +532,7 @@ impl Overlay {
                     (r.y + half).ceil() as i32,
                 ),
                 layer: None,
-                ring: [radius * (0.4 + 0.6 * p) / half, width / half, 1.0 / half, 0.0],
+                ring: [radius / half, stroke / 2.0 / half, 1.0 / half, 0.0],
                 color: [c[0] * a, c[1] * a, c[2] * a, a],
             });
         }

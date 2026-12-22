@@ -1601,8 +1601,6 @@ fn demo() -> (Vec<(u64, Demo)>, u64) {
     (script, t + 3500)
 }
 
-const RIPPLE_MS: u64 = 350;
-
 /// The keys tab's preview, drawn with the recorder's own keycap painter.
 struct Preview {
     factory: ID2D1Factory,
@@ -1657,7 +1655,7 @@ impl Preview {
             }
             self.next += 1;
         }
-        self.ripples.retain(|r| now < r.0 + RIPPLE_MS);
+        self.ripples.retain(|r| now < r.0 + overlay::RIPPLE_MS);
         now
     }
 
@@ -1715,16 +1713,15 @@ impl Preview {
                 }
                 if options.clicks {
                     for (at, x, y, right) in &self.ripples {
-                        let t = (now - at) as f32 / RIPPLE_MS as f32;
-                        let color = if *right { [0.94, 0.55, 0.0] } else { [0.11, 0.49, 0.84] };
-                        brush.SetColor(&overlay::rgba(color, 1.0 - t));
-                        let radius = h * 0.04 * (1.0 + t);
+                        let progress = (now - at) as f32 / overlay::RIPPLE_MS as f32;
+                        let (radius, stroke, color, alpha) = overlay::ripple(progress, cap as f32, *right);
+                        brush.SetColor(&overlay::rgba(color, alpha));
                         let ellipse = D2D1_ELLIPSE {
                             point: windows::Foundation::Numerics::Vector2 { x: w * x, y: h * y },
                             radiusX: radius,
                             radiusY: radius,
                         };
-                        target.DrawEllipse(&ellipse, brush, 2.0, None);
+                        target.DrawEllipse(&ellipse, brush, stroke, None);
                     }
                 }
             }
