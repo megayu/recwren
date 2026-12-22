@@ -459,6 +459,8 @@ struct Ui {
     banner_brush: HBRUSH,
     bg_brush: HBRUSH,
     fg_brush: HBRUSH,
+    /// The tab page's background, which is not a system colour on Windows 11.
+    pane: (COLORREF, HBRUSH),
     /// Why each hotkey is shown in red, if it is.
     conflicts: [Option<String>; 3],
     update_request: usize,
@@ -672,6 +674,7 @@ unsafe fn create() {
             banner_brush: CreateSolidBrush(BANNER_BACK),
             bg_brush: HBRUSH::default(),
             fg_brush: HBRUSH::default(),
+            pane: (COLORREF(0), HBRUSH::default()),
             conflicts,
             update_request: 0,
             update_url: None,
@@ -791,6 +794,7 @@ unsafe fn layout() {
             send(*control, WM_SETFONT, font.0 as usize, 0);
         }
         send(item(ID_MAX_UPDOWN), UDM_SETBUDDY, item(ID_MAX).0 as usize, 0);
+        update_pane();
         if !old_font.is_invalid() {
             let _ = DeleteObject(old_font.into());
         }
@@ -1390,16 +1394,56 @@ fn on_notify(header: &NMHDR) {
     }
 }
 
+/// Samples the middle of the tab page as the tab control draws it.
+fn pane_color(tab: HWND) -> COLORREF {
+    let fallback = COLORREF(unsafe { GetSysColor(COLOR_WINDOW) });
+    unsafe {
+        let mut rect = RECT::default();
+        if GetClientRect(tab, &mut rect).is_err() || rect.right < 2 || rect.bottom < 2 {
+            return fallback;
+        }
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, rect.right, rect.bottom);
+        ReleaseDC(None, screen);
+        let old = SelectObject(dc, bitmap.into());
+        send(
+            tab,
+            WM_PRINTCLIENT,
+            dc.0 as usize,
+            (PRF_CLIENT | PRF_ERASEBKGND) as isize,
+        );
+        let color = GetPixel(dc, rect.right / 2, rect.bottom * 3 / 4);
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        if color.0 == CLR_INVALID { fallback } else { color }
+    }
+}
+
+fn update_pane() {
+    let color = pane_color(item(ID_TAB));
+    let brush = unsafe { CreateSolidBrush(color) };
+    if let Some(old) = ui(|u| std::mem::replace(&mut u.pane, (color, brush)).1)
+        && !old.is_invalid()
+    {
+        unsafe {
+            let _ = DeleteObject(old.into());
+        }
+    }
+}
+
 /// Text and background colours of labels and buttons: white inside the tabs, red conflicts, gray hints.
 fn control_color(dc: HDC, control: HWND) -> Option<LRESULT> {
     let id = unsafe { GetDlgCtrlID(control) };
-    let (in_tab, banner, bg, fg) = ui(|u| {
+    let (in_tab, banner, bg, fg, pane) = ui(|u| {
         let spec = u.controls.iter().position(|c| *c == control).map(|i| &u.specs[i]);
         (
             spec.is_some_and(|s| s.page.is_some()),
             u.banner_brush,
             u.bg_brush,
             u.fg_brush,
+            u.pane,
         )
     })?;
     unsafe {
@@ -1420,9 +1464,12 @@ fn control_color(dc: HDC, control: HWND) -> Option<LRESULT> {
             }
             _ => {}
         }
-        let background = if in_tab { COLOR_WINDOW } else { COLOR_BTNFACE };
-        SetBkColor(dc, COLORREF(GetSysColor(background)));
-        Some(LRESULT(GetSysColorBrush(background).0 as isize))
+        if in_tab {
+            SetBkColor(dc, pane.0);
+            return Some(LRESULT(pane.1.0 as isize));
+        }
+        SetBkColor(dc, COLORREF(GetSysColor(COLOR_BTNFACE)));
+        Some(LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize))
     }
 }
 
@@ -1470,6 +1517,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 layout();
                 LRESULT(0)
             }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                update_pane();
+                let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+                DefWindowProcW(window, message, wparam, lparam)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(window);
                 LRESULT(0)
@@ -1483,6 +1535,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                         u.banner_brush.into(),
                         u.bg_brush.into(),
                         u.fg_brush.into(),
+                        u.pane.1.into(),
                     ] {
                         let _ = DeleteObject(object);
                     }
