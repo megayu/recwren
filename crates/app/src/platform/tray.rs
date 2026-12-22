@@ -200,6 +200,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 apply(window, Command::Quit, Instant::now(), None);
                 LRESULT(0)
             }
+            // Sign-out, restart or shutdown: save the recording before the process is ended.
+            WM_ENDSESSION if wparam.0 != 0 => {
+                apply(window, Command::Quit, Instant::now(), None);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
