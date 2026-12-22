@@ -68,7 +68,8 @@ impl Window {
             if !IsWindow(Some(hwnd)).as_bool() {
                 return Seen::Closed;
             }
-            if IsIconic(hwnd).as_bool() {
+            // A hidden window, e.g. one closed to the tray, would otherwise show what is behind it.
+            if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 return Seen::Minimized;
             }
             let mut r = RECT::default();
