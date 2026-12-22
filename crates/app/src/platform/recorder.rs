@@ -232,7 +232,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         .map_err(fail("screen capture"))?;
     let size = output_size(bounds.size(), request.quality);
     (out.width, out.height) = (size.width, size.height);
-    let source = Source::open(&gpu, monitor, &item, size, request.fps)?;
+    let mut source = Source::open(&gpu, monitor, &item, size, request.fps)?;
     let mut slots = (0..3)
         .map(|_| {
             let texture = video::nv12_texture(&gpu, size)?;
@@ -270,7 +270,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         stop,
         out,
         &gpu,
-        source,
+        &mut source,
         &mut slots,
         &encoder,
         size,
@@ -299,24 +299,15 @@ enum Frame {
 }
 
 /// Follows the target for this frame: switches monitors and updates the crop.
-fn follow(
-    request: &Request,
-    gpu: &Gpu,
-    mut source: Source,
-    slots: &mut [Slot],
-    size: Size,
-) -> Result<(Source, Frame), String> {
+fn follow(request: &Request, gpu: &Gpu, source: &mut Source, slots: &mut [Slot], size: Size) -> Result<Frame, String> {
     let (bounds, monitor) = match view(request) {
-        View::Closed => return Ok((source, Frame::Closed)),
-        View::Blank => return Ok((source, Frame::Blank)),
+        View::Closed => return Ok(Frame::Closed),
+        View::Blank => return Ok(Frame::Blank),
         View::Show { bounds, monitor } => (bounds, monitor),
     };
     if monitor.handle != source.monitor.handle {
         let item = Capture::item(monitor.handle).map_err(fail("screen capture"))?;
-        // The old monitor's buffers go first, so two sets never hold video memory at once.
-        drop(source);
-        unsafe { gpu.context.Flush() };
-        source = Source::open(gpu, monitor, &item, size, request.fps)?;
+        *source = Source::open(gpu, monitor, &item, size, request.fps)?;
         for slot in slots.iter_mut() {
             slot.view = source
                 .converter
@@ -324,7 +315,7 @@ fn follow(
                 .map_err(fail("video buffers"))?;
         }
     }
-    let frame = match source.place(bounds, size) {
+    Ok(match source.place(bounds, size) {
         Some((crop, dest)) => {
             source.converter.set_rects(crop, dest);
             Frame::Shown(Placement {
@@ -334,8 +325,7 @@ fn follow(
             })
         }
         None => Frame::Blank,
-    };
-    Ok((source, frame))
+    })
 }
 
 /// Where this frame's picture comes from and lands, to place clicks in the frame.
@@ -388,7 +378,7 @@ fn encode_loop(
     stop: &AtomicBool,
     out: &mut Outcome,
     gpu: &Gpu,
-    mut source: Source,
+    source: &mut Source,
     slots: &mut [Slot],
     encoder: &Encoder,
     size: Size,
@@ -436,9 +426,7 @@ fn encode_loop(
             out.dropped += due - tick;
             tick = due;
         }
-        let frame;
-        (source, frame) = follow(request, gpu, source, slots, size)?;
-        let placement = match frame {
+        let placement = match follow(request, gpu, source, slots, size)? {
             Frame::Closed => {
                 out.end = End::WindowClosed;
                 return Ok(());
