@@ -6,6 +6,7 @@ use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use recwren_core::audio_mix::{Mixer, RATE, frame_at};
 use recwren_core::disk;
 use recwren_core::encode_params::{Quality, bitrate, output_size, quality_level};
 use recwren_core::geometry::{Rect, Size, letterbox, place_visible};
@@ -21,6 +22,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::w;
 
+use super::audio::{self, Audio};
 use super::capture::Capture;
 use super::d3d::{self, Gpu};
 use super::encode::Encoder;
@@ -47,6 +49,8 @@ pub struct Request {
     pub dir: PathBuf,
     pub label: String,
     pub max_duration: Option<Duration>,
+    pub system_audio: bool,
+    pub microphone: bool,
     pub requested_at: Instant,
     pub overlay: overlay::Options,
     /// Shown for a second when recording starts.
@@ -216,6 +220,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     let options = &request.overlay;
     let wants_overlay = options.keys || options.clicks || matches!(request.target, Target::Window(_));
     let _hooks = Hooks::start(options.keys, options.clicks);
+    let mut sound = Audio::start(request.system_audio, request.microphone).map(Sound::new);
     // The capture item does not need the device; making both at once shortens the start.
     let handle = monitor.handle.0 as isize;
     let item = std::thread::spawn(move || Capture::item(HMONITOR(handle as _)));
@@ -250,6 +255,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         request.fps,
         bitrate(size, request.fps, request.quality),
         quality_level(request.quality),
+        sound.is_some(),
     ) {
         Ok(encoder) => encoder,
         Err(e) => {
@@ -269,7 +275,9 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         &encoder,
         size,
         wants_overlay,
+        sound.as_mut(),
     );
+    let looped = looped.and_then(|()| sound.map_or(Ok(()), |s| s.finish(&encoder, out.duration_ms)));
     if let Err(e) = encoder.finish() {
         let _ = std::fs::remove_file(&part);
         return Err(looped.err().unwrap_or_else(|| fail("saving the video")(e)));
@@ -376,6 +384,7 @@ fn encode_loop(
     encoder: &Encoder,
     size: Size,
     wants_overlay: bool,
+    mut sound: Option<&mut Sound>,
 ) -> Result<(), String> {
     let timer = Timer::new()?;
     let fps = u64::from(request.fps);
@@ -396,6 +405,9 @@ fn encode_loop(
     }
     out.first_frame_ms = request.requested_at.elapsed().as_millis() as u64;
     let start = Instant::now();
+    if let Some(sound) = &mut sound {
+        sound.begin();
+    }
     // Preparing the overlay competes with starting the capture and the encoder, so it waits for the
     // first frame and never blocks the loop.
     let mut preparing = wants_overlay.then(|| std::thread::spawn(overlay::prepare));
@@ -455,6 +467,9 @@ fn encode_loop(
                     .write(&slot.texture, time, time_of(tick + 1) - time, &slot.free)
                     .map_err(fail("encoder"))?;
                 out.frames += 1;
+                if let Some(sound) = &mut sound {
+                    sound.pump(encoder)?;
+                }
             }
             // The encoder still holds every buffer: drop this frame instead of queueing more.
             None => out.dropped += 1,
@@ -480,6 +495,66 @@ fn encode_loop(
             }
         }
         timer.sleep_until(start + Duration::from_nanos(tick * 1_000_000_000 / fps));
+    }
+}
+
+/// Sound waits this long for late packets before it is mixed and encoded.
+const AUDIO_LATENCY_HNS: i64 = 2_000_000;
+
+/// Audio on the recording clock, whose zero is the first video frame.
+struct Sound {
+    audio: Audio,
+    mixer: Mixer,
+    start_hns: Option<i64>,
+}
+
+impl Sound {
+    fn new(audio: Audio) -> Sound {
+        Sound {
+            audio,
+            mixer: Mixer::new(audio::SOURCES),
+            start_hns: None,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.start_hns = Some(audio::now_hns());
+    }
+
+    fn feed(&mut self, start: i64) {
+        for packet in self.audio.packets.try_iter() {
+            self.mixer.add(
+                packet.source,
+                frame_at(packet.hns - start),
+                packet.restart,
+                &packet.samples,
+            );
+        }
+    }
+
+    fn write(&mut self, encoder: &Encoder, until: u64) -> Result<(), String> {
+        let from = self.mixer.position();
+        let pcm = self.mixer.take(until);
+        let at = |frame: u64| (frame * 10_000_000 / u64::from(RATE)) as i64;
+        let end = at(until.max(from));
+        encoder
+            .write_audio(&pcm, at(from), end - at(from))
+            .map_err(fail("audio encoder"))
+    }
+
+    fn pump(&mut self, encoder: &Encoder) -> Result<(), String> {
+        let Some(start) = self.start_hns else { return Ok(()) };
+        self.feed(start);
+        let until = frame_at(audio::now_hns() - start - AUDIO_LATENCY_HNS).max(0) as u64;
+        self.write(encoder, until)
+    }
+
+    /// Encodes the rest of the sound up to the end of the video.
+    fn finish(mut self, encoder: &Encoder, duration_ms: u64) -> Result<(), String> {
+        self.audio.stop();
+        let Some(start) = self.start_hns else { return Ok(()) };
+        self.feed(start);
+        self.write(encoder, duration_ms * u64::from(RATE) / 1000)
     }
 }
 

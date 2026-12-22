@@ -1,3 +1,4 @@
+mod audio;
 mod capture;
 mod config;
 pub mod console;
@@ -86,6 +87,8 @@ fn request_for(
         dir: output::dir(settings).ok_or("cannot find the Videos folder")?,
         label,
         max_duration: None,
+        system_audio: settings.system_audio,
+        microphone: settings.microphone,
         requested_at,
         overlay: overlay::Options {
             keys: settings.keys_enabled,

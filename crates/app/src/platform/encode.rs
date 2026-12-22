@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use recwren_core::audio_mix::{CHANNELS, RATE};
 use recwren_core::geometry::Size;
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -21,6 +22,7 @@ pub struct Encoder {
     writer: IMFSinkWriter,
     _manager: IMFDXGIDeviceManager,
     stream: u32,
+    audio: Option<u32>,
     pub info: EncoderInfo,
 }
 
@@ -45,9 +47,45 @@ unsafe fn video_type(subtype: &GUID, size: Size, fps: u32) -> Result<IMFMediaTyp
     }
 }
 
+unsafe fn audio_type(subtype: &GUID) -> Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS as u32)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        Ok(t)
+    }
+}
+
+/// 48 kHz stereo AAC at 128 kbit/s next to the video when `audio` is set.
+unsafe fn add_audio(writer: &IMFSinkWriter) -> Result<u32> {
+    unsafe {
+        let output = audio_type(&MFAudioFormat_AAC)?;
+        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000)?;
+        let stream = writer.AddStream(&output)?;
+        let input = audio_type(&MFAudioFormat_PCM)?;
+        let block = (CHANNELS * 2) as u32;
+        input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block)?;
+        input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * block)?;
+        writer.SetInputMediaType(stream, &input, None)?;
+        Ok(stream)
+    }
+}
+
 impl Encoder {
     /// Writes to `path` as MP4 regardless of its extension.
-    pub fn new(gpu: &Gpu, path: &Path, size: Size, fps: u32, bitrate: u32, quality: u32) -> Result<Encoder> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        gpu: &Gpu,
+        path: &Path,
+        size: Size,
+        fps: u32,
+        bitrate: u32,
+        quality: u32,
+        audio: bool,
+    ) -> Result<Encoder> {
         unsafe {
             let mut token = 0;
             let mut manager = None;
@@ -78,12 +116,14 @@ impl Encoder {
             if writer.SetInputMediaType(stream, &input, &params).is_err() {
                 writer.SetInputMediaType(stream, &input, None)?;
             }
+            let audio = if audio { Some(add_audio(&writer)?) } else { None };
             writer.BeginWriting()?;
             let info = encoder_info(&writer, stream);
             Ok(Encoder {
                 writer,
                 _manager: manager,
                 stream,
+                audio,
                 info,
             })
         }
@@ -103,6 +143,28 @@ impl Encoder {
             let callback: IMFAsyncCallback = Released(free.clone()).into();
             tracked.SetAllocator(&callback, None)?;
             self.writer.WriteSample(self.stream, &sample)
+        }
+    }
+
+    /// Queues interleaved 16-bit PCM starting at `time`, both in 100 ns units.
+    pub fn write_audio(&self, pcm: &[i16], time: i64, duration: i64) -> Result<()> {
+        let Some(stream) = self.audio else { return Ok(()) };
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let bytes = (pcm.len() * 2) as u32;
+            let buffer = MFCreateMemoryBuffer(bytes)?;
+            let mut data = std::ptr::null_mut();
+            buffer.Lock(&mut data, None, None)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), data, bytes as usize);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration)?;
+            self.writer.WriteSample(stream, &sample)
         }
     }
 

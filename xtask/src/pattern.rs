@@ -1,6 +1,6 @@
 //! Full-screen test pattern for the recording check: a frame counter as a barcode plus known colour patches.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -24,6 +24,8 @@ pub const PATCHES: [(u8, u8, u8); 6] = [
     (128, 128, 128),
 ];
 pub const BACKGROUND: (u8, u8, u8) = (64, 64, 64);
+pub const FLASH_Y: i32 = 260;
+pub const FLASH: i32 = 200;
 
 /// Centre of barcode cell `bit` (most significant first) in monitor pixels.
 pub fn bit_center(bit: u32) -> (i32, i32) {
@@ -34,7 +36,12 @@ pub fn patch_center(index: usize) -> (i32, i32) {
     (CELL + index as i32 * (PATCH + 20) + PATCH / 2, PATCH_Y + PATCH / 2)
 }
 
+pub fn flash_center() -> (i32, i32) {
+    (CELL + FLASH / 2, FLASH_Y + FLASH / 2)
+}
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
+static FLASHING: AtomicBool = AtomicBool::new(false);
 
 /// The frame counter the pattern shows now, or shows next.
 pub fn counter() -> u32 {
@@ -93,6 +100,14 @@ impl Pattern {
 impl Pattern {
     pub fn window(&self) -> HWND {
         HWND(self.window as *mut _)
+    }
+
+    /// Turns the flash square white or black right away.
+    pub fn flash(&self, on: bool) {
+        FLASHING.store(on, Ordering::Relaxed);
+        unsafe {
+            let _ = InvalidateRect(Some(self.window()), None, false);
+        }
     }
 }
 
@@ -153,6 +168,7 @@ unsafe extern "system" fn proc_(window: HWND, message: u32, wparam: WPARAM, lpar
                     let left = CELL + i * (PATCH + 20);
                     let _ = ExcludeClipRect(dc, left, PATCH_Y, left + PATCH, PATCH_Y + PATCH);
                 }
+                let _ = ExcludeClipRect(dc, CELL, FLASH_Y, CELL + FLASH, FLASH_Y + FLASH);
                 fill(dc, 0, 0, (client.right, client.bottom), BACKGROUND);
                 let _ = SelectClipRgn(dc, None);
                 let value = gray(COUNTER.load(Ordering::Relaxed));
@@ -164,6 +180,12 @@ unsafe extern "system" fn proc_(window: HWND, message: u32, wparam: WPARAM, lpar
                 for (i, &color) in PATCHES.iter().enumerate() {
                     fill(dc, CELL + i as i32 * (PATCH + 20), PATCH_Y, (PATCH, PATCH), color);
                 }
+                let flash = if FLASHING.load(Ordering::Relaxed) {
+                    (255, 255, 255)
+                } else {
+                    (0, 0, 0)
+                };
+                fill(dc, CELL, FLASH_Y, (FLASH, FLASH), flash);
                 let _ = EndPaint(window, &ps);
                 LRESULT(0)
             }

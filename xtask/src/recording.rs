@@ -45,8 +45,8 @@ while (Get-Process -Id $ProcId -ErrorAction SilentlyContinue) {
 "$([int64]$memory) $([int64]$gpu)"
 "#;
 
-struct Run {
-    json: String,
+pub(crate) struct Run {
+    pub json: String,
     peak_private: u64,
     cpu: Duration,
     wall: Duration,
@@ -151,7 +151,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     }
 }
 
-fn primary_monitor() -> RECT {
+pub(crate) fn primary_monitor() -> RECT {
     unsafe {
         let handle = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -179,7 +179,7 @@ dir={}
     Ok(config)
 }
 
-fn record(exe: &Path, config: &Path, dir: &Path, mode: &str, seconds: u32) -> Result<Run, String> {
+pub(crate) fn record(exe: &Path, config: &Path, dir: &Path, mode: &str, seconds: u32) -> Result<Run, String> {
     let started = Instant::now();
     let mut child = Command::new(exe)
         .args(["record", mode, "--seconds", &seconds.to_string(), "--json", "--config"])
@@ -622,7 +622,7 @@ fn key(vk: VIRTUAL_KEY) {
 }
 
 /// The raw value of `key` in a flat JSON object.
-fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let start = json.find(&format!("\"{key}\":"))? + key.len() + 3;
     let rest = &json[start..];
     if let Some(body) = rest.strip_prefix('"') {
@@ -640,7 +640,7 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("\u{5c}\u{5c}", "\u{5c}").replace("\u{5c}\"", "\"")
 }
 

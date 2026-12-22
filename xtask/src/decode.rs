@@ -1,4 +1,4 @@
-//! Decodes an MP4 with the Media Foundation source reader into RGB32 frames for the recording check.
+//! Decodes an MP4 with the Media Foundation source reader into RGB32 frames and PCM for the recording checks.
 
 use std::path::Path;
 
@@ -8,6 +8,8 @@ use windows::core::{Error, HSTRING, Result};
 pub struct Frame {
     pub width: u32,
     pub height: u32,
+    /// Presentation time in 100 ns units.
+    pub time: i64,
     stride: i32,
     data: Vec<u8>,
 }
@@ -52,8 +54,9 @@ unsafe fn read(path: &Path, each: &mut impl FnMut(&Frame)) -> Result<u32> {
         let mut count = 0;
         loop {
             let mut flags = 0;
+            let mut time = 0;
             let mut sample = None;
-            reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(count);
             }
@@ -67,10 +70,71 @@ unsafe fn read(path: &Path, each: &mut impl FnMut(&Frame)) -> Result<u32> {
             each(&Frame {
                 width,
                 height,
+                time,
                 stride,
                 data: bytes,
             });
             count += 1;
+        }
+    }
+}
+
+pub struct Sound {
+    pub rate: u32,
+    /// The first channel only.
+    pub samples: Vec<i16>,
+    /// Presentation time of the first sample in 100 ns units.
+    pub start: i64,
+}
+
+/// Decodes the first audio stream to 16-bit PCM.
+pub fn sound(path: &Path) -> Result<Sound> {
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let result = read_sound(path);
+        let _ = MFShutdown();
+        result
+    }
+}
+
+unsafe fn read_sound(path: &Path) -> Result<Sound> {
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        let stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+        let wanted = MFCreateMediaType()?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        wanted.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        reader.SetCurrentMediaType(stream, None, &wanted)?;
+        let current = reader.GetCurrentMediaType(stream)?;
+        let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+        let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize;
+        let mut sound = Sound {
+            rate,
+            samples: Vec::new(),
+            start: 0,
+        };
+        let mut first = true;
+        loop {
+            let mut flags = 0;
+            let mut time = 0;
+            let mut sample = None;
+            reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(sound);
+            }
+            let Some(sample) = sample else { continue };
+            if first {
+                sound.start = time;
+                first = false;
+            }
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let mut data = std::ptr::null_mut();
+            let mut length = 0;
+            buffer.Lock(&mut data, None, Some(&mut length))?;
+            let pcm = std::slice::from_raw_parts(data as *const i16, length as usize / 2);
+            sound.samples.extend(pcm.iter().step_by(channels));
+            buffer.Unlock()?;
         }
     }
 }

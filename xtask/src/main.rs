@@ -3,6 +3,7 @@
 mod decode;
 mod pattern;
 mod recording;
+mod sync;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -244,6 +245,7 @@ fn real_layer(report: &mut Report) {
         recording::check_region(&exe_path(), &temp_dir("region")),
     );
     report.add("overlay", recording::check_overlay(&exe_path(), &temp_dir("overlay")));
+    report.add("audio sync", sync::check(&exe_path(), &temp_dir("sync")));
 }
 
 fn check_dependencies() -> Status {
