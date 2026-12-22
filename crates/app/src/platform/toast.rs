@@ -31,7 +31,8 @@ thread_local! {
     static TOAST: RefCell<Option<Toast>> = const { RefCell::new(None) };
 }
 
-fn font(height: i32, weight: FONT_WEIGHT) -> HFONT {
+/// Segoe UI `height` pixels high; also used by the other popups.
+pub(super) fn font(height: i32, weight: FONT_WEIGHT) -> HFONT {
     unsafe {
         CreateFontW(
             -height,
@@ -52,7 +53,7 @@ fn font(height: i32, weight: FONT_WEIGHT) -> HFONT {
     }
 }
 
-fn measure(dc: HDC, font: HFONT, text: &mut [u16]) -> (i32, i32) {
+pub(super) fn measure(dc: HDC, font: HFONT, text: &mut [u16]) -> (i32, i32) {
     unsafe {
         let old = SelectObject(dc, font.into());
         let mut r = RECT::default();

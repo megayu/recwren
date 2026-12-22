@@ -15,6 +15,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use super::toast;
+
 const WM_AREA: u32 = WM_APP + 1;
 const FLASH_MS: u32 = 300;
 const TIP_MS: u32 = 1000;
@@ -152,33 +154,15 @@ unsafe fn place_frame(strips: &[HWND], area: Option<Rect>, thin: bool) {
 unsafe fn show_tip(area: Rect, text: &str, instance: HINSTANCE) -> Option<HWND> {
     unsafe {
         let (_, dpi) = monitor_of(area);
-        let font = CreateFontW(
-            -(15 * dpi / 96),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = toast::font(15 * dpi / 96, FW_SEMIBOLD);
         let mut text: Vec<u16> = text.encode_utf16().collect();
         let dc = GetDC(None);
-        let old = SelectObject(dc, font.into());
-        let mut size = RECT::default();
-        DrawTextW(dc, &mut text, &mut size, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(dc, old);
+        let (width, height) = toast::measure(dc, font, &mut text);
         ReleaseDC(None, dc);
         TIP.set(Some((text, font)));
         let pad = 12 * dpi / 96;
-        let width = (size.right + 2 * pad).min(area.width());
-        let height = size.bottom + pad;
+        let width = (width + 2 * pad).min(area.width());
+        let height = height + pad;
         let window = popup(w!("RecwrenTip"), instance, 235)?;
         let _ = SetWindowPos(
             window,

@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::monitor::Monitor;
+use super::toast;
 
 pub const WINDOW_CLASS: PCWSTR = w!("RecwrenRegionPicker");
 
@@ -171,22 +172,7 @@ pub fn pick(monitor: &Monitor, last: Option<Rect>, lang: Lang) -> Option<Rect> {
             return None;
         };
         let dpi = GetDpiForWindow(window).max(96) as i32;
-        let font = CreateFontW(
-            -(13 * dpi / 96),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = toast::font(13 * dpi / 96, FW_NORMAL);
         with(|p| (p.dpi, p.font) = (dpi, font));
         let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(window, SW_SHOW);
