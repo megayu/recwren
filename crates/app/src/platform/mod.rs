@@ -12,7 +12,9 @@ mod overlay;
 pub mod record_cli;
 mod recorder;
 mod region_picker;
+mod signals;
 mod single_instance;
+mod toast;
 pub mod tray;
 mod video;
 mod window;
@@ -64,7 +66,19 @@ fn request_for(
             (monitor, Target::Area(area), lang.pick("区域", "region").to_string())
         }
     };
+    let started = lang.pick("开始录制", "Recording started");
+    let start_tip = match &target {
+        Target::Window(window) => match window.title().chars().take(60).collect::<String>() {
+            title if title.is_empty() => started.to_string(),
+            title => format!("{started} · {title}"),
+        },
+        Target::Area(_) => match monitor::number(&monitor) {
+            Some(n) => format!("{started} · {} {n}", lang.pick("屏幕", "Display")),
+            None => started.to_string(),
+        },
+    };
     Ok(recorder::Request {
+        start_tip,
         monitor,
         target,
         fps: settings.fps,

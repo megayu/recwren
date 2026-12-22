@@ -96,7 +96,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     let detail = format!(
         "{}x{} @{FPS} for {} ms, {} frames, {} dropped, {} KB, first frame {} ms,\nencoder {} (hardware {}), adapter {},\n\
          peak private {} MB, CPU {cpu_pct:.1}% of all cores, GPU dedicated {gpu},\n\
-         decoded {} frames, {} unreadable, {} repeated, {} backwards, max colour error {}",
+         decoded {} frames, {} unreadable, {} repeated, {} backwards, max colour error {}, {} with screen signals",
         analysis.size.0,
         analysis.size.1,
         field("duration_ms"),
@@ -113,6 +113,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         analysis.repeated,
         analysis.backwards,
         analysis.max_color_error,
+        analysis.signals,
     );
     let _ = std::fs::remove_file(&file);
     let mut failures = Vec::new();
@@ -130,6 +131,9 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     }
     if analysis.max_color_error > COLOR_TOLERANCE {
         failures.push("colour patches are off: wrong colour conversion".into());
+    }
+    if analysis.signals > 0 {
+        failures.push("the recording frame or start tip shows in the video".into());
     }
     if dropped * 200 > frames + dropped {
         failures.push("more than 0.5% dropped frames (budget 15)".into());
@@ -245,6 +249,8 @@ struct Analysis {
     repeated: u32,
     backwards: u32,
     max_color_error: i32,
+    /// Frames showing the recording frame along the edges or the start tip in the middle.
+    signals: u32,
 }
 
 fn analyze(file: &Path) -> windows::core::Result<Analysis> {
@@ -255,6 +261,7 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
         repeated: 0,
         backwards: 0,
         max_color_error: 0,
+        signals: 0,
     };
     let mut previous: Option<u32> = None;
     a.decoded = decode::frames(file, |f| {
@@ -291,6 +298,26 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
                 .max()
                 .unwrap_or(0);
             a.max_color_error = a.max_color_error.max(error);
+        }
+        let (w, h) = (f.width as i32, f.height as i32);
+        let edges = (0..w)
+            .step_by(64)
+            .flat_map(|x| [(x, 1), (x, 4), (x, h - 2), (x, h - 5)])
+            .chain(
+                (0..h)
+                    .step_by(64)
+                    .flat_map(|y| [(1, y), (4, y), (w - 2, y), (w - 5, y)]),
+            );
+        // Above the cursor, which sits in the middle of the screen.
+        let tip = (-80..=80).step_by(16).map(|dx| (w / 2 + dx, h / 2 - 12));
+        let off = |(r, g, b): (u8, u8, u8)| {
+            let (er, eg, eb) = pattern::BACKGROUND;
+            [(r, er), (g, eg), (b, eb)]
+                .iter()
+                .any(|&(p, e)| (i32::from(p) - i32::from(e)).abs() > COLOR_TOLERANCE)
+        };
+        if edges.chain(tip).any(|(x, y)| off(f.pixel(x, y))) {
+            a.signals += 1;
         }
     })?;
     Ok(a)

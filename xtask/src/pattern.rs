@@ -23,7 +23,7 @@ pub const PATCHES: [(u8, u8, u8); 6] = [
     (0, 0, 0),
     (128, 128, 128),
 ];
-const BACKGROUND: (u8, u8, u8) = (64, 64, 64);
+pub const BACKGROUND: (u8, u8, u8) = (64, 64, 64);
 
 /// Centre of barcode cell `bit` (most significant first) in monitor pixels.
 pub fn bit_center(bit: u32) -> (i32, i32) {

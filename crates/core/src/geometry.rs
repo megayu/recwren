@@ -104,6 +104,25 @@ pub fn exclude_taskbar(monitor: Rect, edge: Edge, thickness: i32) -> Rect {
 
 /// Largest size with the aspect ratio of `src` that fits in `bounds`, never upscaled, with even
 /// dimensions as NV12 and H.264 require.
+/// The four strips (top, bottom, left, right) of a `thickness` frame around `area`, kept inside
+/// `bounds`: outside the area where there is room, otherwise along its inner edge.
+pub fn frame_strips(area: Rect, bounds: Rect, thickness: i32) -> [Rect; 4] {
+    let t = thickness;
+    let outer = Rect::new(
+        (area.left - t).max(bounds.left),
+        (area.top - t).max(bounds.top),
+        (area.right + t).min(bounds.right),
+        (area.bottom + t).min(bounds.bottom),
+    );
+    let inner = Rect::new(outer.left + t, outer.top + t, outer.right - t, outer.bottom - t);
+    [
+        Rect::new(outer.left, outer.top, outer.right, inner.top),
+        Rect::new(outer.left, inner.bottom, outer.right, outer.bottom),
+        Rect::new(outer.left, inner.top, inner.left, inner.bottom),
+        Rect::new(inner.right, inner.top, outer.right, inner.bottom),
+    ]
+}
+
 pub fn fit_within(src: Size, bounds: Size) -> Size {
     let (sw, sh) = (u64::from(src.width), u64::from(src.height));
     let (bw, bh) = (u64::from(bounds.width), u64::from(bounds.height));

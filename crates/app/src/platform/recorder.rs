@@ -28,6 +28,7 @@ use super::input::{self, Hooks};
 use super::monitor::Monitor;
 use super::output;
 use super::overlay::{self, Overlay, Planes, Prepared};
+use super::signals::Signals;
 use super::video::{self, Converter};
 use super::window::{Seen, Window};
 
@@ -48,6 +49,8 @@ pub struct Request {
     pub max_duration: Option<Duration>,
     pub requested_at: Instant,
     pub overlay: overlay::Options,
+    /// Shown for a second when recording starts.
+    pub start_tip: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -327,6 +330,11 @@ struct Placement {
 }
 
 impl Placement {
+    /// The recorded part of the screen in virtual-desktop pixels.
+    fn area(self) -> Rect {
+        self.crop.offset(self.monitor.left, self.monitor.top)
+    }
+
     fn to_frame(self, x: i32, y: i32) -> Option<(f32, f32)> {
         let (x, y) = (x - self.monitor.left, y - self.monitor.top);
         let c = self.crop;
@@ -395,6 +403,7 @@ fn encode_loop(
     let mut tick = 0;
     let mut placement = None;
     let mut overlay = None;
+    let mut signals: Option<Signals> = None;
     loop {
         if preparing.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(prepared) = preparing.take()
@@ -411,6 +420,17 @@ fn encode_loop(
             out.end = End::WindowClosed;
             return Ok(());
         };
+        match (&mut signals, placement) {
+            (Some(signals), placement) => signals.follow(placement.map(Placement::area)),
+            (None, Some(placement)) => {
+                signals = Signals::show(
+                    placement.area(),
+                    source.capture.border_hidden,
+                    request.start_tip.clone(),
+                );
+            }
+            (None, None) => {}
+        }
         if tick > 0 {
             source
                 .capture

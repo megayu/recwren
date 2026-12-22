@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::recorder::{self, End, Outcome, Recording};
-use super::{config, hotkey, icon, output, pick_region, region_picker, request_for, single_instance};
+use super::{config, hotkey, icon, output, pick_region, region_picker, request_for, single_instance, toast};
 
 const WM_TRAY: u32 = WM_APP + 2;
 /// Posted by the recording thread when its file is closed; wparam is the session id.
@@ -28,6 +28,7 @@ const IDM_TASKBAR: usize = 1;
 const IDM_OPEN_FOLDER: usize = 2;
 const IDM_SETTINGS: usize = 3;
 const IDM_EXIT: usize = 4;
+const TIMER_ELAPSED: usize = 1;
 
 struct State {
     lang: Lang,
@@ -41,6 +42,8 @@ struct State {
     config_file: Option<String>,
     /// The area picked for the region recording about to start.
     region: Option<Rect>,
+    /// When the current recording started, for the elapsed time in the tray tip.
+    since: Option<Instant>,
 }
 
 thread_local! {
@@ -78,6 +81,7 @@ pub fn run(config_file: Option<&str>) -> i32 {
             recording: None,
             config_file: config_file.map(str::to_string),
             region: None,
+            since: None,
         }));
         // A hidden top-level window rather than a message-only one: the tray menu needs a foreground window.
         let Ok(window) = CreateWindowExW(
@@ -109,6 +113,10 @@ pub fn run(config_file: Option<&str>) -> i32 {
     exit::OK
 }
 
+fn clock(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 fn notify_data(window: HWND) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -119,7 +127,15 @@ fn notify_data(window: HWND) -> NOTIFYICONDATAW {
         hIcon: state(|s| s.icon).unwrap_or_default(),
         ..Default::default()
     };
-    for (dst, src) in data.szTip.iter_mut().zip("Recwren".encode_utf16()) {
+    let tip = state(|s| match s.since {
+        Some(since) => {
+            let recording = s.lang.pick("录制中", "Recording");
+            format!("Recwren · {recording} {}", clock(since.elapsed().as_secs()))
+        }
+        None => "Recwren".to_string(),
+    })
+    .unwrap_or_default();
+    for (dst, src) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
         *dst = src;
     }
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -151,6 +167,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_HOTKEY => {
                 on_hotkey(window, wparam.0, Instant::now());
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_ELAPSED => {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &notify_data(window));
                 LRESULT(0)
             }
             WM_RECORDING_ENDED => {
@@ -342,8 +362,15 @@ unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
         let window = HWND(raw as *mut core::ffi::c_void);
         let _ = PostMessageW(Some(window), WM_RECORDING_ENDED, WPARAM(session as usize), LPARAM(0));
     });
-    state(|s| s.recording = Some((session, recording)));
-    unsafe { set_icon(window, true) };
+    state(|s| {
+        s.recording = Some((session, recording));
+        s.since = Some(Instant::now());
+    });
+    unsafe {
+        toast::close();
+        set_icon(window, true);
+        SetTimer(Some(window), TIMER_ELAPSED, 1000, None);
+    }
 }
 
 unsafe fn on_recording_ended(window: HWND, session: u32) {
@@ -362,25 +389,33 @@ unsafe fn on_recording_ended(window: HWND, session: u32) {
 }
 
 unsafe fn finished(window: HWND, outcome: Outcome) {
-    let lang = state(|s| s.lang).unwrap_or(Lang::En);
+    let lang = state(|s| {
+        s.since = None;
+        s.lang
+    })
+    .unwrap_or(Lang::En);
     unsafe {
+        let _ = KillTimer(Some(window), TIMER_ELAPSED);
         set_icon(window, false);
-        let text = match (&outcome.error, outcome.end) {
-            (Some(e), _) => format!("{}{e}", lang.pick("录制失败：", "Recording failed: ")),
-            (None, End::DiskLow) => lang
-                .pick(
-                    "磁盘空间不足，录制已停止并保存。",
-                    "Disk space is low; the recording was stopped and saved.",
-                )
-                .to_string(),
-            _ => return,
-        };
-        MessageBoxW(
-            Some(window),
-            &HSTRING::from(text),
-            w!("Recwren"),
-            MB_OK | MB_ICONWARNING,
-        );
+    }
+    let saved = outcome.file.as_ref().map(|file| {
+        let name = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let hint = lang.pick("点击在文件夹中显示", "Click to show it in its folder");
+        format!("{name} · {}\n{hint}", clock(outcome.duration_ms / 1000))
+    });
+    match (&outcome.error, outcome.end, saved) {
+        (Some(e), _, _) => toast::show(lang.pick("录制失败", "Recording failed"), e, None, 6000),
+        (None, End::DiskLow, saved) => toast::show(
+            lang.pick(
+                "磁盘空间不足，录制已停止并保存",
+                "Disk space is low; the recording was stopped and saved",
+            ),
+            &saved.unwrap_or_default(),
+            outcome.file,
+            6000,
+        ),
+        (None, _, Some(saved)) => toast::show(lang.pick("已保存", "Saved"), &saved, outcome.file, 3000),
+        (None, _, None) => {}
     }
 }
 

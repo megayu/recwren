@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EDD_GET_DEVICE_INTERFACE_NAME, FindWindowExW, GetCursorPos, GetWindowRect,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
 use windows::core::{PCWSTR, w};
 
 #[derive(Clone, Copy, Debug)]
@@ -106,4 +107,22 @@ pub fn containing(area: Rect) -> Option<Monitor> {
         y: (area.top + area.bottom) / 2,
     };
     from_handle(unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The display number shown in Windows display settings, when more than one monitor is attached.
+pub fn number(monitor: &Monitor) -> Option<u32> {
+    if unsafe { GetSystemMetrics(SM_CMONITORS) } < 2 {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(monitor.handle, &mut info.monitorInfo).ok().ok()? };
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let name = String::from_utf16_lossy(&info.szDevice[..len]);
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    name[name.len() - digits..].parse().ok()
 }

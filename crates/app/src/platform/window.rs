@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
 };
 use windows::core::PWSTR;
 
@@ -54,6 +54,12 @@ impl Window {
             }
             Some(Window(hwnd.0 as isize))
         }
+    }
+
+    pub fn title(self) -> String {
+        let mut text = [0u16; 256];
+        let len = unsafe { GetWindowTextW(self.hwnd(), &mut text) }.max(0) as usize;
+        String::from_utf16_lossy(&text[..len])
     }
 
     pub fn look(self) -> Seen {

@@ -16,6 +16,8 @@ pub struct Capture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pub size: Size,
+    /// False on Windows 10, which always draws its yellow border around captured screens.
+    pub border_hidden: bool,
 }
 
 impl Capture {
@@ -37,11 +39,15 @@ impl Capture {
         )?;
         let session = pool.CreateCaptureSession(item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
-        // Windows 11 only; Windows 10 always shows its yellow border.
-        let _ = session.SetIsBorderRequired(false);
+        let border_hidden = session.SetIsBorderRequired(false).is_ok();
         session.StartCapture()?;
         let size = Size::new(item_size.Width as u32, item_size.Height as u32);
-        Ok(Capture { pool, session, size })
+        Ok(Capture {
+            pool,
+            session,
+            size,
+            border_hidden,
+        })
     }
 
     /// Copies the newest frame since the last call into `target` (same size as the monitor).
