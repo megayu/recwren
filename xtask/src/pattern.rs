@@ -96,6 +96,20 @@ impl Drop for Pattern {
     }
 }
 
+/// Consecutive Gray codes differ in one bit, so a frame captured mid-paint still shows the old or the new value.
+fn gray(value: u32) -> u32 {
+    value ^ (value >> 1)
+}
+
+pub fn from_gray(mut code: u32) -> u32 {
+    let mut shift = code >> 1;
+    while shift != 0 {
+        code ^= shift;
+        shift >>= 1;
+    }
+    code
+}
+
 fn fill(dc: HDC, left: i32, top: i32, size: (i32, i32), (r, g, b): (u8, u8, u8)) {
     unsafe {
         let brush = CreateSolidBrush(COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)));
@@ -123,8 +137,14 @@ unsafe extern "system" fn proc_(window: HWND, message: u32, wparam: WPARAM, lpar
                 let dc = BeginPaint(window, &mut ps);
                 let mut client = RECT::default();
                 let _ = GetClientRect(window, &mut client);
+                let _ = ExcludeClipRect(dc, CELL, BAR_Y, CELL + BITS as i32 * CELL, BAR_Y + CELL);
+                for i in 0..PATCHES.len() as i32 {
+                    let left = CELL + i * (PATCH + 20);
+                    let _ = ExcludeClipRect(dc, left, PATCH_Y, left + PATCH, PATCH_Y + PATCH);
+                }
                 fill(dc, 0, 0, (client.right, client.bottom), BACKGROUND);
-                let value = COUNTER.load(Ordering::Relaxed);
+                let _ = SelectClipRgn(dc, None);
+                let value = gray(COUNTER.load(Ordering::Relaxed));
                 for bit in 0..BITS {
                     let on = value >> (BITS - 1 - bit) & 1 == 1;
                     let color = if on { (255, 255, 255) } else { (0, 0, 0) };

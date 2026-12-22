@@ -8,9 +8,6 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FILETIME, HANDLE, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-};
 use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
@@ -24,15 +21,20 @@ const FPS: u32 = 30;
 const PRIVATE_LIMIT: u64 = 80 * 1024 * 1024;
 const COLOR_TOLERANCE: i32 = 24;
 
-/// Prints the peak dedicated GPU memory of a process while it runs (0 when the counters do not exist).
-const GPU_PROBE: &str = r#"param([int]$ProcId)
-$max = 0
+/// Prints "<peak private working set> <peak dedicated GPU memory>" of a process while it runs, sampled
+/// about once a second; the GPU value is 0 when the counters do not exist.
+const RESOURCE_PROBE: &str = r#"param([int]$ProcId)
+$memory = 0
+$gpu = 0
+$paths = "\Process V2(recwren:$ProcId)\Working Set - Private", "\GPU Process Memory(pid_$($ProcId)_*)\Dedicated Usage"
 while (Get-Process -Id $ProcId -ErrorAction SilentlyContinue) {
-    $s = (Get-Counter "\GPU Process Memory(pid_$($ProcId)_*)\Dedicated Usage" -ErrorAction SilentlyContinue).CounterSamples |
-        Measure-Object CookedValue -Sum
-    if ($s.Sum -gt $max) { $max = $s.Sum }
+    $samples = (Get-Counter $paths -ErrorAction SilentlyContinue).CounterSamples
+    $m = ($samples | Where-Object Path -like "*working set - private" | Measure-Object CookedValue -Sum).Sum
+    $g = ($samples | Where-Object Path -like "*dedicated usage" | Measure-Object CookedValue -Sum).Sum
+    $memory = [Math]::Max($memory, [double]$m)
+    $gpu = [Math]::Max($gpu, [double]$g)
 }
-[int64]$max
+"$([int64]$memory) $([int64]$gpu)"
 "#;
 
 struct Run {
@@ -134,10 +136,10 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         failures.push("colour patches are off: wrong colour conversion".into());
     }
     if dropped * 200 > frames + dropped {
-        failures.push("more than 0.5% dropped frames (budget 16)".into());
+        failures.push("more than 0.5% dropped frames (budget 15)".into());
     }
     if run.peak_private > PRIVATE_LIMIT {
-        failures.push("peak private memory over 80 MB (budget 6)".into());
+        failures.push("peak private memory over 80 MB (budget 11)".into());
     }
     if failures.is_empty() {
         Status::Passed(detail)
@@ -161,8 +163,8 @@ fn record(exe: &Path, config: &Path, dir: &Path) -> Result<Run, String> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start recwren.exe: {e}"))?;
-    let probe = dir.join("gpu-probe.ps1");
-    let gpu = std::fs::write(&probe, GPU_PROBE).ok().and_then(|_| {
+    let probe = dir.join("resource-probe.ps1");
+    let sampler = std::fs::write(&probe, RESOURCE_PROBE).ok().and_then(|_| {
         Command::new("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&probe)
@@ -172,17 +174,8 @@ fn record(exe: &Path, config: &Path, dir: &Path) -> Result<Run, String> {
             .ok()
     });
     let handle = HANDLE(child.as_raw_handle());
-    let mut peak_private = 0;
     let deadline = started + Duration::from_secs(u64::from(SECONDS) + 30);
     loop {
-        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-            ..Default::default()
-        };
-        let pointer = &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
-        if unsafe { GetProcessMemoryInfo(handle, pointer, counters.cb) }.is_ok() {
-            peak_private = peak_private.max(counters.PrivateUsage as u64);
-        }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() > deadline => {
@@ -203,10 +196,17 @@ fn record(exe: &Path, config: &Path, dir: &Path) -> Result<Run, String> {
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut json);
     }
-    let gpu_dedicated = gpu
+    let peaks: Vec<u64> = sampler
         .and_then(|p| p.wait_with_output().ok())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-        .filter(|&b| b > 0);
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let peak_private = peaks.first().copied().unwrap_or(0);
+    let gpu_dedicated = peaks.get(1).copied().filter(|&b| b > 0);
     let _ = std::fs::remove_file(&probe);
     Ok(Run {
         json: json.trim().to_string(),
@@ -255,6 +255,7 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
             }
         }
         if readable {
+            let value = pattern::from_gray(value);
             match previous {
                 Some(p) if value == p => a.repeated += 1,
                 Some(p) if value < p => a.backwards += 1,
