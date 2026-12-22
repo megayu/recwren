@@ -42,12 +42,15 @@ struct State {
     settings: Settings,
     recorder: recorder_state::State,
     next_session: u32,
-    recording: Option<(u32, Recording)>,
+    recording: Option<Active>,
     config_file: Option<String>,
-    /// The area picked for the region recording about to start.
-    region: Option<Rect>,
-    /// When the current recording started, for the elapsed time in the tray tip.
-    since: Option<Instant>,
+}
+
+struct Active {
+    session: u32,
+    recording: Recording,
+    /// For the elapsed time in the tray tip.
+    since: Instant,
 }
 
 thread_local! {
@@ -93,8 +96,6 @@ pub fn run(config_file: Option<&str>) -> i32 {
             next_session: 1,
             recording: None,
             config_file: config_file.map(str::to_string),
-            region: None,
-            since: None,
         }));
         // A hidden top-level window rather than a message-only one: the tray menu needs a foreground window.
         let Ok(window) = CreateWindowExW(
@@ -145,8 +146,8 @@ fn notify_data(window: HWND) -> NOTIFYICONDATAW {
         hIcon: state(|s| s.icon).unwrap_or_default(),
         ..Default::default()
     };
-    let tip = state(|s| match s.since {
-        Some(since) => {
+    let tip = state(|s| match &s.recording {
+        Some(Active { since, .. }) => {
             let recording = s.lang.pick("录制中", "Recording");
             format!("Recwren · {recording} {}", clock(since.elapsed().as_secs()))
         }
@@ -196,7 +197,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_CLOSE => {
-                apply(window, Command::Quit, Instant::now());
+                apply(window, Command::Quit, Instant::now(), None);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -204,11 +205,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                set_icon(window, state(|s| s.since.is_some()).unwrap_or_default());
+                set_icon(window, state(|s| s.recording.is_some()).unwrap_or_default());
                 LRESULT(0)
             }
             m if Some(m) == state(|s| s.taskbar_created) => {
-                set_icon(window, state(|s| s.since.is_some()).unwrap_or_default());
+                set_icon(window, state(|s| s.recording.is_some()).unwrap_or_default());
                 add_tray_icon(window);
                 LRESULT(0)
             }
@@ -261,7 +262,7 @@ unsafe fn show_menu(window: HWND) {
             }
             IDM_OPEN_FOLDER => open_video_folder(),
             IDM_SETTINGS => show_settings(window),
-            IDM_EXIT => apply(window, Command::Quit, Instant::now()),
+            IDM_EXIT => apply(window, Command::Quit, Instant::now(), None),
             _ => {}
         }
     }
@@ -392,17 +393,15 @@ unsafe fn on_hotkey(window: HWND, id: usize, at: Instant) {
         let Some(area) = pick_region(&mut settings, config_file.as_deref(), lang) else {
             return;
         };
-        state(|s| {
-            s.settings.last_region = settings.last_region;
-            s.region = Some(area);
-        });
-        unsafe { apply(window, Command::Toggle(mode), Instant::now()) };
+        state(|s| s.settings.last_region = settings.last_region);
+        unsafe { apply(window, Command::Toggle(mode), Instant::now(), Some(area)) };
         return;
     }
-    unsafe { apply(window, Command::Toggle(mode), at) };
+    unsafe { apply(window, Command::Toggle(mode), at, None) };
 }
 
-unsafe fn apply(window: HWND, command: Command, at: Instant) {
+/// `region` is the area picked for a region recording.
+unsafe fn apply(window: HWND, command: Command, at: Instant, region: Option<Rect>) {
     let Some(effect) = state(|s| {
         let (next, effect) = recorder_state::step(s.recorder, command, s.next_session);
         s.recorder = next;
@@ -416,10 +415,13 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
     unsafe {
         match effect {
             Effect::None => {}
-            Effect::Start { session, mode } => start_recording(window, session, mode, at),
-            Effect::Stop { .. } => {
-                if let Some((_, recording)) = state(|s| s.recording.take()).flatten() {
-                    finished(window, recording.stop());
+            Effect::Start { session, mode } => start_recording(window, session, mode, at, region),
+            Effect::Stop { exit, .. } => {
+                if let Some(active) = state(|s| s.recording.take()).flatten() {
+                    finished(window, active.recording.stop());
+                }
+                if exit {
+                    quit(window);
                 }
             }
             Effect::Exit => quit(window),
@@ -427,17 +429,9 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
     }
 }
 
-unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
-    let Some(request) = state(|s| {
-        request_for(
-            mode,
-            &s.settings,
-            s.settings.desktop_taskbar,
-            s.lang,
-            at,
-            s.region.take(),
-        )
-    }) else {
+unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant, region: Option<Rect>) {
+    let Some(request) = state(|s| request_for(mode, &s.settings, s.settings.desktop_taskbar, s.lang, at, region))
+    else {
         return;
     };
     let request = match request {
@@ -452,7 +446,7 @@ unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
                         ..Default::default()
                     },
                 );
-                apply(window, Command::Ended { session }, at);
+                apply(window, Command::Ended { session }, at, None);
             }
             return;
         }
@@ -463,8 +457,11 @@ unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
         let _ = PostMessageW(Some(window), WM_RECORDING_ENDED, WPARAM(session as usize), LPARAM(0));
     });
     state(|s| {
-        s.recording = Some((session, recording));
-        s.since = Some(Instant::now());
+        s.recording = Some(Active {
+            session,
+            recording,
+            since: Instant::now(),
+        })
     });
     unsafe {
         toast::close();
@@ -476,24 +473,20 @@ unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
 unsafe fn on_recording_ended(window: HWND, session: u32) {
     // The recording ended by itself (error, low disk) rather than by the hotkey.
     let ended = state(|s| match &s.recording {
-        Some((id, _)) if *id == session => s.recording.take(),
+        Some(active) if active.session == session => s.recording.take(),
         _ => None,
     })
     .flatten();
     unsafe {
-        if let Some((_, recording)) = ended {
-            finished(window, recording.wait());
+        if let Some(active) = ended {
+            finished(window, active.recording.wait());
         }
-        apply(window, Command::Ended { session }, Instant::now());
+        apply(window, Command::Ended { session }, Instant::now(), None);
     }
 }
 
 unsafe fn finished(window: HWND, outcome: Outcome) {
-    let lang = state(|s| {
-        s.since = None;
-        s.lang
-    })
-    .unwrap_or(Lang::En);
+    let lang = lang();
     unsafe {
         let _ = KillTimer(Some(window), TIMER_ELAPSED);
         set_icon(window, false);
