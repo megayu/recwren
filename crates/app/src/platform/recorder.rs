@@ -83,6 +83,17 @@ pub struct Outcome {
     pub adapter: String,
     pub end: End,
     pub error: Option<String>,
+    /// Set when the user can act on the error; the tray explains it in the display language.
+    pub problem: Option<Problem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Busy,
+    FolderUnwritable,
+    DiskFull,
+    WindowGone,
+    TooShort,
 }
 
 pub struct Recording {
@@ -206,13 +217,25 @@ fn view(request: &Request) -> View {
 }
 
 fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(), String> {
-    let _lock = Lock::acquire().ok_or("another recording is in progress")?;
-    std::fs::create_dir_all(&request.dir).map_err(|e| format!("cannot create {}: {e}", request.dir.display()))?;
+    let mut refuse = |problem, error: String| {
+        out.problem = Some(problem);
+        error
+    };
+    let _lock = Lock::acquire().ok_or_else(|| refuse(Problem::Busy, "another recording is in progress".into()))?;
+    std::fs::create_dir_all(&request.dir).map_err(|e| {
+        refuse(
+            Problem::FolderUnwritable,
+            format!("cannot create {}: {e}", request.dir.display()),
+        )
+    })?;
     if output::free_space(&request.dir).is_some_and(|free| free < disk::MIN_FREE_TO_START) {
-        return Err("less than 1 GB is free on the output drive".into());
+        return Err(refuse(
+            Problem::DiskFull,
+            "less than 1 GB is free on the output drive".into(),
+        ));
     }
     let View::Show { bounds, monitor } = view(request) else {
-        return Err("the window is minimized or closed".into());
+        return Err(refuse(Problem::WindowGone, "the window is minimized or closed".into()));
     };
     if bounds.width() < 2 || bounds.height() < 2 {
         return Err("the area to record is empty".into());
@@ -246,8 +269,10 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         })
         .collect::<windows::core::Result<Vec<_>>>()
         .map_err(fail("video buffers"))?;
-    let (part, file) =
-        output::new_file(&request.dir, &request.label).map_err(|e| format!("cannot create the video file: {e}"))?;
+    let (part, file) = output::new_file(&request.dir, &request.label).map_err(|e| {
+        out.problem = Some(Problem::FolderUnwritable);
+        format!("cannot create the video file: {e}")
+    })?;
     let encoder = match Encoder::new(
         &gpu,
         &part,
@@ -395,6 +420,7 @@ fn encode_loop(
         .map_err(fail("screen capture"))?
     {
         if stop.load(Ordering::Acquire) {
+            out.problem = Some(Problem::TooShort);
             return Err("stopped before the first frame arrived".into());
         }
         if waiting.elapsed() > Duration::from_secs(5) {

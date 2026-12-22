@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::recorder::{self, End, Outcome, Recording};
+use super::recorder::{self, End, Outcome, Problem, Recording};
 use super::settings_window::{self, Banner};
 use super::{config, hotkey, icon, output, pick_region, region_picker, request_for, single_instance, toast};
 
@@ -502,7 +502,21 @@ unsafe fn finished(window: HWND, outcome: Outcome) {
         format!("{name} · {}\n{hint}", clock(outcome.duration_ms / 1000))
     });
     match (&outcome.error, outcome.end, saved) {
-        (Some(e), _, _) => toast::show(lang.pick("录制失败", "Recording failed"), e, None, 6000),
+        (Some(e), _, saved) => {
+            let reason = outcome.problem.map_or(e.as_str(), |p| problem_text(lang, p));
+            match saved {
+                Some(saved) => toast::show(
+                    lang.pick(
+                        "录制出错，已保存录到的部分",
+                        "Recording failed; what was recorded is saved",
+                    ),
+                    &format!("{reason}\n{saved}"),
+                    outcome.file,
+                    6000,
+                ),
+                None => toast::show(lang.pick("录制失败", "Recording failed"), reason, None, 6000),
+            }
+        }
         (None, End::DiskLow, saved) => toast::show(
             lang.pick(
                 "磁盘空间不足，录制已停止并保存",
@@ -514,6 +528,22 @@ unsafe fn finished(window: HWND, outcome: Outcome) {
         ),
         (None, _, Some(saved)) => toast::show(lang.pick("已保存", "Saved"), &saved, outcome.file, 3000),
         (None, _, None) => {}
+    }
+}
+
+fn problem_text(lang: Lang, problem: Problem) -> &'static str {
+    match problem {
+        Problem::Busy => lang.pick("已有一个录制在进行", "Another recording is in progress"),
+        Problem::FolderUnwritable => lang.pick(
+            "无法在保存位置创建视频，请在设置中检查保存位置",
+            "Cannot create the video in the save folder; check it in Settings",
+        ),
+        Problem::DiskFull => lang.pick(
+            "保存位置所在磁盘剩余空间不足 1 GB",
+            "Less than 1 GB is free on the drive of the save folder",
+        ),
+        Problem::WindowGone => lang.pick("窗口已最小化或关闭", "The window is minimized or closed"),
+        Problem::TooShort => lang.pick("录制时间太短，没有保存视频", "The recording was too short to save"),
     }
 }
 
