@@ -9,4 +9,5 @@ pub mod hotkey;
 pub mod lang;
 pub mod naming;
 pub mod recorder_state;
+pub mod region;
 pub mod settings;

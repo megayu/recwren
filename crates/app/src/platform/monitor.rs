@@ -1,10 +1,13 @@
 use recwren_core::geometry::{Rect, exclude_taskbar, taskbar_edge};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetCursorPos, GetWindowRect};
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EDD_GET_DEVICE_INTERFACE_NAME, FindWindowExW, GetCursorPos, GetWindowRect,
+};
+use windows::core::{PCWSTR, w};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
@@ -64,4 +67,43 @@ fn taskbar_on(monitor: &Monitor) -> Option<Rect> {
         }
     }
     None
+}
+
+/// Stable identity of the display on `monitor`: the device interface path, not its number.
+pub fn device_path(monitor: &Monitor) -> String {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        if !GetMonitorInfoW(monitor.handle, &mut info.monitorInfo).as_bool() {
+            return String::new();
+        }
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !EnumDisplayDevicesW(
+            PCWSTR(info.szDevice.as_ptr()),
+            0,
+            &mut device,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+        {
+            return String::new();
+        }
+        let len = device
+            .DeviceID
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(device.DeviceID.len());
+        String::from_utf16_lossy(&device.DeviceID[..len])
+    }
+}
+
+pub fn containing(area: Rect) -> Option<Monitor> {
+    let center = POINT {
+        x: (area.left + area.right) / 2,
+        y: (area.top + area.bottom) / 2,
+    };
+    from_handle(unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) })
 }

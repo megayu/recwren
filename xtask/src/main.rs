@@ -211,6 +211,10 @@ fn verify(real: bool) -> ExitCode {
                 "window recording",
                 recording::check_window(&exe_path(), &temp_dir("window")),
             );
+            report.add(
+                "region recording",
+                recording::check_region(&exe_path(), &temp_dir("region")),
+            );
         }
     } else {
         let status = match real_reason() {

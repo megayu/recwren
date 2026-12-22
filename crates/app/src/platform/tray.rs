@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use recwren_core::cli::exit;
+use recwren_core::geometry::Rect;
 use recwren_core::hotkey::Action;
 use recwren_core::lang::Lang;
 use recwren_core::recorder_state::{self, Command, Effect, Mode};
@@ -17,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::recorder::{self, End, Outcome, Recording};
-use super::{config, hotkey, icon, output, request_for, single_instance};
+use super::{config, hotkey, icon, output, pick_region, region_picker, request_for, single_instance};
 
 const WM_TRAY: u32 = WM_APP + 2;
 /// Posted by the recording thread when its file is closed; wparam is the session id.
@@ -37,6 +38,9 @@ struct State {
     recorder: recorder_state::State,
     next_session: u32,
     recording: Option<(u32, Recording)>,
+    config_file: Option<String>,
+    /// The area picked for the region recording about to start.
+    region: Option<Rect>,
 }
 
 thread_local! {
@@ -72,6 +76,8 @@ pub fn run(config_file: Option<&str>) -> i32 {
             recorder: recorder_state::State::Idle,
             next_session: 1,
             recording: None,
+            config_file: config_file.map(str::to_string),
+            region: None,
         }));
         // A hidden top-level window rather than a message-only one: the tray menu needs a foreground window.
         let Ok(window) = CreateWindowExW(
@@ -261,10 +267,27 @@ unsafe fn on_hotkey(window: HWND, id: usize, at: Instant) {
         Action::Window => Mode::Window,
         Action::Region => Mode::Region,
     };
-    // Region recording comes later in M3.
-    if mode != Mode::Region {
-        unsafe { apply(window, Command::Toggle(mode), at) };
+    if region_picker::is_open() {
+        return;
     }
+    let idle = state(|s| s.recorder == recorder_state::State::Idle).unwrap_or(false);
+    if mode == Mode::Region && idle {
+        // The picker runs its own message loop, so the state must not stay borrowed meanwhile.
+        let Some((mut settings, config_file, lang)) = state(|s| (s.settings.clone(), s.config_file.clone(), s.lang))
+        else {
+            return;
+        };
+        let Some(area) = pick_region(&mut settings, config_file.as_deref(), lang) else {
+            return;
+        };
+        state(|s| {
+            s.settings.last_region = settings.last_region;
+            s.region = Some(area);
+        });
+        unsafe { apply(window, Command::Toggle(mode), Instant::now()) };
+        return;
+    }
+    unsafe { apply(window, Command::Toggle(mode), at) };
 }
 
 unsafe fn apply(window: HWND, command: Command, at: Instant) {
@@ -293,7 +316,8 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
 }
 
 unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
-    let Some(request) = state(|s| request_for(mode, &s.settings, s.include_taskbar, s.lang, at)) else {
+    let Some(request) = state(|s| request_for(mode, &s.settings, s.include_taskbar, s.lang, at, s.region.take()))
+    else {
         return;
     };
     let request = match request {

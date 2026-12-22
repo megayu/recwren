@@ -10,10 +10,15 @@ use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MoveWindow, SW_MINIMIZE, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VIRTUAL_KEY, VK_ESCAPE, VK_MENU,
+    VK_RETURN, keybd_event, mouse_event,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MoveWindow, SW_MINIMIZE, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+};
+
+use windows::core::w;
 
 use crate::Status;
 use crate::decode;
@@ -52,15 +57,7 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let monitor = unsafe {
-        let handle = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(handle, &mut info);
-        info.rcMonitor
-    };
+    let monitor = primary_monitor();
     let config = match write_config(dir) {
         Ok(c) => c,
         Err(e) => return Status::Failed(e),
@@ -144,6 +141,18 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         Status::Passed(detail)
     } else {
         Status::Failed(format!("{}\n{detail}", failures.join("; ")))
+    }
+}
+
+fn primary_monitor() -> RECT {
+    unsafe {
+        let handle = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(handle, &mut info);
+        info.rcMonitor
     }
 }
 
@@ -446,6 +455,130 @@ fn barcode(level: impl Fn((i32, i32)) -> u32) -> Option<u32> {
         }
     }
     Some(pattern::from_gray(value))
+}
+
+/// Region mode: Esc cancels without a file; a dragged selection is recorded at its size without the
+/// picker in it; the next time the same selection is preselected and Enter alone starts.
+pub fn check_region(exe: &Path, dir: &Path) -> Status {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let monitor = primary_monitor();
+    let config = match write_config(dir) {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e),
+    };
+    unsafe {
+        let _ = SetCursorPos((monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2);
+    }
+    let pattern = Pattern::show(monitor);
+    std::thread::sleep(Duration::from_millis(500));
+    let (x0, y0) = (monitor.left, monitor.top);
+    let center = ((monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2);
+    let cancelled = picker_run(exe, &config, dir, move || {
+        click(center);
+        key(VK_ESCAPE);
+    });
+    let dragged = picker_run(exe, &config, dir, move || {
+        drag((x0, y0), (x0 + 800, y0 + 240));
+        key(VK_RETURN);
+    });
+    let remembered = picker_run(exe, &config, dir, move || {
+        click((x0 + 400, y0 + 120));
+        key(VK_RETURN);
+    });
+    drop(pattern);
+    let mut failures = Vec::new();
+    let mut details = Vec::new();
+    match cancelled {
+        Ok(run) if run.json.is_empty() => details.push("Esc cancelled".to_string()),
+        Ok(run) => failures.push(format!("Esc did not cancel: {}", run.json)),
+        Err(e) => failures.push(e),
+    }
+    for (name, run) in [("dragged", dragged), ("preselected", remembered)] {
+        match run.and_then(|run| region_video(&run.json)) {
+            Ok(detail) => details.push(format!("{name}: {detail}")),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    let saved = std::fs::read_to_string(&config).unwrap_or_default();
+    if !saved.contains("|0,0,800,240") {
+        failures.push("last_region was not saved".into());
+    }
+    let detail = details.join("; ");
+    if failures.is_empty() {
+        Status::Passed(detail)
+    } else {
+        Status::Failed(format!("{}\n{detail}", failures.join("; ")))
+    }
+}
+
+fn picker_run(exe: &Path, config: &Path, dir: &Path, steps: impl FnOnce() + Send + 'static) -> Result<Run, String> {
+    let steps = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { FindWindowW(w!("RecwrenRegionPicker"), None) }.is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        steps();
+    });
+    let run = record(exe, config, dir, "region", 3);
+    let _ = steps.join();
+    run
+}
+
+/// Checks a region recording of the pattern's top-left 800x240 and deletes it.
+fn region_video(json: &str) -> Result<String, String> {
+    let field = |key| json_field(json, key).unwrap_or_default();
+    if field("error") != "null" || field("file") == "null" {
+        return Err(json.to_string());
+    }
+    let file = PathBuf::from(unescape(field("file").trim_matches('"')));
+    let analysis = analyze(&file).map_err(|e| format!("decode failed: {e}"));
+    let _ = std::fs::remove_file(&file);
+    let a = analysis?;
+    let detail = format!(
+        "{}x{}, {} frames, {} unreadable, max colour error {}",
+        a.size.0, a.size.1, a.decoded, a.unreadable, a.max_color_error
+    );
+    if a.size != (800, 240) {
+        return Err(format!("size is not the selection; {detail}"));
+    }
+    if a.unreadable * 100 > a.decoded || a.backwards > 0 || a.max_color_error > COLOR_TOLERANCE {
+        return Err(format!("the pattern is not recorded as it is on screen; {detail}"));
+    }
+    Ok(detail)
+}
+
+fn click(at: (i32, i32)) {
+    unsafe {
+        let _ = SetCursorPos(at.0, at.1);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+fn drag(from: (i32, i32), to: (i32, i32)) {
+    unsafe {
+        let _ = SetCursorPos(from.0, from.1);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        for i in 1..=10 {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = SetCursorPos(from.0 + (to.0 - from.0) * i / 10, from.1 + (to.1 - from.1) * i / 10);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+fn key(vk: VIRTUAL_KEY) {
+    unsafe {
+        keybd_event(vk.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
 }
 
 /// The raw value of `key` in a flat JSON object.

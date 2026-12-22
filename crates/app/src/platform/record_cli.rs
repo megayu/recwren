@@ -8,12 +8,21 @@ use recwren_core::recorder_state::Mode;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use super::recorder::{self, End, Outcome};
-use super::{config, request_for};
+use super::{config, pick_region, request_for};
 
 pub fn run(mode: Mode, seconds: u32, config_file: Option<&str>, json: bool) -> i32 {
-    let settings = config::load(config_file);
+    let mut settings = config::load(config_file);
     let lang = Lang::from_langid(unsafe { GetUserDefaultUILanguage() });
-    let request = match request_for(mode, &settings, settings.desktop_taskbar, lang, Instant::now()) {
+    let region = if mode == Mode::Region {
+        let Some(area) = pick_region(&mut settings, config_file, lang) else {
+            eprintln!("recwren: region selection cancelled");
+            return exit::FAILURE;
+        };
+        Some(area)
+    } else {
+        None
+    };
+    let request = match request_for(mode, &settings, settings.desktop_taskbar, lang, Instant::now(), region) {
         Ok(mut request) => {
             request.max_duration = Some(Duration::from_secs(u64::from(seconds)));
             request

@@ -9,6 +9,7 @@ mod monitor;
 mod output;
 pub mod record_cli;
 mod recorder;
+mod region_picker;
 mod single_instance;
 pub mod tray;
 mod video;
@@ -16,8 +17,10 @@ mod window;
 
 use std::time::Instant;
 
+use recwren_core::geometry::Rect;
 use recwren_core::lang::Lang;
 use recwren_core::recorder_state::Mode;
+use recwren_core::region::LastRegion;
 use recwren_core::settings::Settings;
 
 use recorder::Target;
@@ -30,6 +33,7 @@ fn request_for(
     include_taskbar: bool,
     lang: Lang,
     requested_at: Instant,
+    region: Option<Rect>,
 ) -> Result<recorder::Request, String> {
     let (monitor, target, label) = match mode {
         Mode::Desktop => {
@@ -52,7 +56,11 @@ fn request_for(
             }
             (monitor, Target::Window(window), label)
         }
-        Mode::Region => return Err("region recording is not implemented yet".into()),
+        Mode::Region => {
+            let area = region.ok_or("no region was selected")?;
+            let monitor = monitor::containing(area).ok_or("cannot find the monitor of the region")?;
+            (monitor, Target::Area(area), lang.pick("区域", "region").to_string())
+        }
     };
     Ok(recorder::Request {
         monitor,
@@ -64,4 +72,22 @@ fn request_for(
         max_duration: None,
         requested_at,
     })
+}
+
+/// Shows the region picker on the monitor under the cursor and remembers the choice in `settings` and
+/// the INI file. Returns the area in virtual-desktop coordinates.
+fn pick_region(settings: &mut Settings, config_file: Option<&str>, lang: Lang) -> Option<Rect> {
+    let monitor = monitor::under_cursor()?;
+    let path = monitor::device_path(&monitor);
+    let size = monitor.rect.size();
+    let last = LastRegion::parse(&settings.last_region).and_then(|l| l.on(&path, size));
+    let rect = region_picker::pick(&monitor, last, lang)?;
+    settings.last_region = LastRegion {
+        monitor: path,
+        monitor_size: size,
+        rect,
+    }
+    .to_ini();
+    config::save_value(config_file, "state", "last_region", &settings.last_region);
+    Some(rect.offset(monitor.rect.left, monitor.rect.top))
 }

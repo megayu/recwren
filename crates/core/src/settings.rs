@@ -182,6 +182,52 @@ pub fn parse(text: &str) -> Loaded {
     }
 }
 
+/// `text` with `key` in `[section]` set to `value`, keeping every other line as it is.
+pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let entry = format!("{key}={value}");
+    let header = |l: &str| {
+        l.trim()
+            .strip_prefix('[')
+            .and_then(|l| l.strip_suffix(']'))
+            .map(|n| n.trim().to_ascii_lowercase())
+    };
+    let start = lines.iter().position(|l| header(l).as_deref() == Some(section));
+    match start {
+        Some(start) => {
+            let end = (start + 1..lines.len())
+                .find(|&i| header(&lines[i]).is_some())
+                .unwrap_or(lines.len());
+            let existing = (start + 1..end).find(|&i| {
+                lines[i]
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            });
+            match existing {
+                Some(i) => lines[i] = entry,
+                None => {
+                    let last = (start..end)
+                        .rev()
+                        .find(|&i| !lines[i].trim().is_empty())
+                        .unwrap_or(start);
+                    lines.insert(last + 1, entry);
+                }
+            }
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(entry);
+        }
+    }
+    let mut out = lines.join(newline);
+    out.push_str(newline);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +261,23 @@ mod tests {
         assert_eq!(s.keys_linger_ms, defaults.keys_linger_ms);
         assert_eq!((s.quality, s.fps, s.dir.as_str()), (Quality::Small, 60, "D:/Videos"));
         assert!(parse("[meta]\nversion=2\n").newer_version);
+    }
+
+    #[test]
+    fn set_value_keeps_other_lines() {
+        let text = "; mine\r\n[output]\r\nfps=60\r\n\r\n[state]\r\nlast_region=old\r\n";
+        assert_eq!(
+            set_value(text, "state", "last_region", "new"),
+            "; mine\r\n[output]\r\nfps=60\r\n\r\n[state]\r\nlast_region=new\r\n"
+        );
+        assert_eq!(
+            set_value("[output]\nfps=60\n\n[keys]\nmax=5\n", "output", "dir", "D:/v"),
+            "[output]\nfps=60\ndir=D:/v\n\n[keys]\nmax=5\n"
+        );
+        assert_eq!(set_value("", "state", "last_region", "x"), "[state]\nlast_region=x\n");
+        assert_eq!(
+            set_value("[meta]\nversion=1", "state", "k", "v"),
+            "[meta]\nversion=1\n\n[state]\nk=v\n"
+        );
     }
 }
