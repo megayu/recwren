@@ -584,6 +584,7 @@ unsafe fn create() {
             let class = WNDCLASSW {
                 lpfnWndProc: proc,
                 hInstance: instance.into(),
+                hIcon: LoadIconW(Some(instance.into()), super::icon::resource(super::icon::APP)).unwrap_or_default(),
                 hCursor: cursor,
                 hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
                 lpszClassName: name,
