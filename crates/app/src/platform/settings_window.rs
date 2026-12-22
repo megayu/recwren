@@ -996,10 +996,18 @@ fn load() {
 
 /// Saves a change, shows the banner when it cannot be saved, and shows the settings again.
 fn change(f: impl FnOnce(&mut Settings)) {
+    apply(f, true);
+}
+
+fn apply(f: impl FnOnce(&mut Settings), save: bool) {
     if LOADING.get() {
         return;
     }
-    tray::update(f);
+    if save {
+        tray::update(f);
+    } else {
+        tray::adjust(f);
+    }
     refresh();
 }
 
@@ -1098,13 +1106,19 @@ fn on_command(window: HWND, id: i32, code: u32) {
     }
 }
 
-fn on_scroll(control: HWND) {
+/// A drag saves once, when the thumb is released (`TB_THUMBPOSITION`), not on every step.
+fn on_scroll(control: HWND, code: u32) {
+    let save = match code {
+        TB_ENDTRACK => return,
+        TB_THUMBTRACK => false,
+        _ => true,
+    };
     let id = unsafe { GetDlgCtrlID(control) };
     let position = send(control, TBM_GETPOS, 0, 0) as u32;
     match id {
-        ID_MARGIN => change(|s| s.keys_margin_pct = position),
-        ID_OPACITY => change(|s| s.keys_opacity = position),
-        ID_LINGER => change(|s| s.keys_linger_ms = position * 500),
+        ID_MARGIN => apply(|s| s.keys_margin_pct = position, save),
+        ID_OPACITY => apply(|s| s.keys_opacity = position, save),
+        ID_LINGER => apply(|s| s.keys_linger_ms = position * 500, save),
         _ => {}
     }
 }
@@ -1484,7 +1498,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_HSCROLL => {
-                on_scroll(HWND(lparam.0 as *mut core::ffi::c_void));
+                on_scroll(HWND(lparam.0 as *mut core::ffi::c_void), (wparam.0 & 0xffff) as u32);
                 LRESULT(0)
             }
             WM_NOTIFY => {

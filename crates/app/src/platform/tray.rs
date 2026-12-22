@@ -323,8 +323,13 @@ pub fn banner() -> Banner {
 
 /// Changes the settings for the next recording and saves them.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Banner {
-    state(|s| f(&mut s.settings));
+    adjust(f);
     save()
+}
+
+/// Changes the settings for the next recording without saving them.
+pub fn adjust(f: impl FnOnce(&mut Settings)) {
+    state(|s| f(&mut s.settings));
 }
 
 pub fn hotkeys_ok() -> [bool; 3] {
