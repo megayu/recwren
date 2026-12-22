@@ -18,7 +18,16 @@ pub fn output_size(source: Size, quality: Quality) -> Size {
     fit_within(source, bounds)
 }
 
-/// Average bitrate in bits per second.
+/// Encoder quality from 0 to 100 for constant-quality rate control.
+pub fn quality_level(quality: Quality) -> u32 {
+    match quality {
+        Quality::Clear => 70,
+        Quality::Balanced => 55,
+        Quality::Small => 40,
+    }
+}
+
+/// Average bitrate in bits per second, declared in the stream header.
 pub fn bitrate(size: Size, fps: u32, quality: Quality) -> u32 {
     let bits_per_pixel = match quality {
         Quality::Clear => 0.12,

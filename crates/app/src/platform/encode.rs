@@ -47,7 +47,7 @@ unsafe fn video_type(subtype: &GUID, size: Size, fps: u32) -> Result<IMFMediaTyp
 
 impl Encoder {
     /// Writes to `path` as MP4 regardless of its extension.
-    pub fn new(gpu: &Gpu, path: &Path, size: Size, fps: u32, bitrate: u32) -> Result<Encoder> {
+    pub fn new(gpu: &Gpu, path: &Path, size: Size, fps: u32, bitrate: u32, quality: u32) -> Result<Encoder> {
         unsafe {
             let mut token = 0;
             let mut manager = None;
@@ -65,7 +65,19 @@ impl Encoder {
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             let stream = writer.AddStream(&output)?;
-            writer.SetInputMediaType(stream, &video_type(&MFVideoFormat_NV12, size, fps)?, None)?;
+            let input = video_type(&MFVideoFormat_NV12, size, fps)?;
+            // Constant quality spends bits only where the screen changes, so still screens stay small.
+            let mut params = None;
+            MFCreateAttributes(&mut params, 2)?;
+            let params: IMFAttributes = params.ok_or_else(Error::empty)?;
+            params.SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_Quality.0 as u32,
+            )?;
+            params.SetUINT32(&CODECAPI_AVEncCommonQuality, quality)?;
+            if writer.SetInputMediaType(stream, &input, &params).is_err() {
+                writer.SetInputMediaType(stream, &input, None)?;
+            }
             writer.BeginWriting()?;
             let info = encoder_info(&writer, stream);
             Ok(Encoder {

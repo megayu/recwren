@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use recwren_core::disk;
-use recwren_core::encode_params::{Quality, bitrate, output_size};
+use recwren_core::encode_params::{Quality, bitrate, output_size, quality_level};
 use recwren_core::geometry::{Rect, letterbox};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11VideoProcessorOutputView};
@@ -190,6 +190,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
         size,
         request.fps,
         bitrate(size, request.fps, request.quality),
+        quality_level(request.quality),
     ) {
         Ok(encoder) => encoder,
         Err(e) => {
