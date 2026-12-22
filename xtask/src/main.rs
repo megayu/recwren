@@ -207,6 +207,10 @@ fn verify(real: bool) -> ExitCode {
             report.add("hotkeys", check_hotkeys());
             report.add("idle", check_idle());
             report.add("recording", recording::check(&exe_path(), &temp_dir("recording")));
+            report.add(
+                "window recording",
+                recording::check_window(&exe_path(), &temp_dir("window")),
+            );
         }
     } else {
         let status = match real_reason() {

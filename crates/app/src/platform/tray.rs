@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::recorder::{self, End, Outcome, Recording};
-use super::{config, desktop_request, hotkey, icon, output, single_instance};
+use super::{config, hotkey, icon, output, request_for, single_instance};
 
 const WM_TRAY: u32 = WM_APP + 2;
 /// Posted by the recording thread when its file is closed; wparam is the session id.
@@ -261,8 +261,8 @@ unsafe fn on_hotkey(window: HWND, id: usize, at: Instant) {
         Action::Window => Mode::Window,
         Action::Region => Mode::Region,
     };
-    // Window and region recording come in M3.
-    if mode == Mode::Desktop {
+    // Region recording comes later in M3.
+    if mode != Mode::Region {
         unsafe { apply(window, Command::Toggle(mode), at) };
     }
 }
@@ -281,7 +281,7 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
     unsafe {
         match effect {
             Effect::None => {}
-            Effect::Start { session, .. } => start_recording(window, session, at),
+            Effect::Start { session, mode } => start_recording(window, session, mode, at),
             Effect::Stop { .. } => {
                 if let Some((_, recording)) = state(|s| s.recording.take()).flatten() {
                     finished(window, recording.stop());
@@ -292,8 +292,8 @@ unsafe fn apply(window: HWND, command: Command, at: Instant) {
     }
 }
 
-unsafe fn start_recording(window: HWND, session: u32, at: Instant) {
-    let Some(request) = state(|s| desktop_request(&s.settings, s.include_taskbar, s.lang, at)) else {
+unsafe fn start_recording(window: HWND, session: u32, mode: Mode, at: Instant) {
+    let Some(request) = state(|s| request_for(mode, &s.settings, s.include_taskbar, s.lang, at)) else {
         return;
     };
     let request = match request {

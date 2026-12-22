@@ -50,8 +50,7 @@ fn win_rect(r: Rect) -> RECT {
 }
 
 impl Converter {
-    /// `crop` is relative to the monitor; `dest` is where it lands inside the `output` frame.
-    pub fn new(gpu: &Gpu, monitor: Size, output: Size, fps: u32, crop: Rect, dest: Rect) -> Result<Converter> {
+    pub fn new(gpu: &Gpu, monitor: Size, output: Size, fps: u32) -> Result<Converter> {
         let device: ID3D11VideoDevice = gpu.device.cast()?;
         let context: ID3D11VideoContext = gpu.context.cast()?;
         let rate = DXGI_RATIONAL {
@@ -91,8 +90,6 @@ impl Converter {
             device.CreateVideoProcessorInputView(&source, &enumerator, &view_desc, Some(&mut input))?;
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&win_rect(crop)));
-            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&win_rect(dest)));
             let input_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
             let output_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: OUTPUT_COLOR_SPACE,
@@ -136,7 +133,23 @@ impl Converter {
         view.ok_or_else(Error::empty)
     }
 
-    pub fn convert(&self, output: &ID3D11VideoProcessorOutputView) -> Result<()> {
+    /// `crop` is relative to the monitor; `dest` is where it lands inside the output frame.
+    pub fn set_rects(&self, crop: Rect, dest: Rect) {
+        unsafe {
+            self.context
+                .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&win_rect(crop)));
+            self.context
+                .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&win_rect(dest)));
+        }
+    }
+
+    /// A `blank` frame is all black, e.g. while the recorded window is minimized.
+    pub fn convert(&self, output: &ID3D11VideoProcessorOutputView, blank: bool) -> Result<()> {
+        // A disabled stream crashes the NVIDIA driver; a fully transparent one shows the black background.
+        unsafe {
+            self.context
+                .VideoProcessorSetStreamAlpha(&self.processor, 0, blank, 0.0)
+        };
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(self.input.clone())),

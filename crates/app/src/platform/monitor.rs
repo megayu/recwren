@@ -20,20 +20,21 @@ fn rect(r: RECT) -> Rect {
 }
 
 pub fn under_cursor() -> Option<Monitor> {
-    unsafe {
-        let mut point = POINT::default();
-        GetCursorPos(&mut point).ok()?;
-        let handle = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(handle, &mut info).ok().ok()?;
-        Some(Monitor {
-            handle,
-            rect: rect(info.rcMonitor),
-        })
-    }
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point).ok()? };
+    from_handle(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+pub fn from_handle(handle: HMONITOR) -> Option<Monitor> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(handle, &mut info).ok().ok()? };
+    Some(Monitor {
+        handle,
+        rect: rect(info.rcMonitor),
+    })
 }
 
 /// Area of `monitor` to record in desktop mode, in virtual-desktop coordinates.

@@ -85,6 +85,12 @@ impl Pattern {
     }
 }
 
+impl Pattern {
+    pub fn window(&self) -> HWND {
+        HWND(self.window as *mut _)
+    }
+}
+
 impl Drop for Pattern {
     fn drop(&mut self) {
         unsafe {

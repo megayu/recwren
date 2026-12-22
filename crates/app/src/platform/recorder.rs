@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use recwren_core::disk;
 use recwren_core::encode_params::{Quality, bitrate, output_size, quality_level};
-use recwren_core::geometry::{Rect, letterbox};
+use recwren_core::geometry::{Rect, Size, letterbox, place_visible};
+use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11VideoProcessorOutputView};
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -26,11 +27,18 @@ use super::encode::Encoder;
 use super::monitor::Monitor;
 use super::output;
 use super::video::{self, Converter};
+use super::window::{Seen, Window};
+
+/// What to record: a fixed area of one monitor (desktop, region) or a window that may move.
+pub enum Target {
+    /// Virtual-desktop coordinates, inside the request's monitor.
+    Area(Rect),
+    Window(Window),
+}
 
 pub struct Request {
     pub monitor: Monitor,
-    /// Virtual-desktop coordinates, inside `monitor`.
-    pub area: Rect,
+    pub target: Target,
     pub fps: u32,
     pub quality: Quality,
     pub dir: PathBuf,
@@ -45,6 +53,7 @@ pub enum End {
     Stopped,
     Duration,
     DiskLow,
+    WindowClosed,
     Failed,
 }
 
@@ -133,47 +142,86 @@ struct Slot {
     free: Arc<AtomicBool>,
 }
 
+/// The monitor being captured; replaced when a recorded window moves to another monitor.
+struct Source {
+    monitor: Monitor,
+    capture: Capture,
+    converter: Converter,
+}
+
+impl Source {
+    fn open(gpu: &Gpu, monitor: Monitor, item: &GraphicsCaptureItem, output: Size, fps: u32) -> Result<Source, String> {
+        let capture = Capture::start(gpu, item).map_err(fail("screen capture"))?;
+        let converter = Converter::new(gpu, capture.size, output, fps).map_err(fail("video processor"))?;
+        Ok(Source {
+            monitor,
+            capture,
+            converter,
+        })
+    }
+
+    /// Crop on the monitor and destination in the frame for `bounds`, or None when none of it is on
+    /// this monitor.
+    fn place(&self, bounds: Rect, output: Size) -> Option<(Rect, Rect)> {
+        let m = self.monitor.rect;
+        let captured = Rect::new(0, 0, self.capture.size.width as i32, self.capture.size.height as i32);
+        let crop = bounds.intersect(m).offset(-m.left, -m.top).intersect(captured);
+        if crop.width() < 1 || crop.height() < 1 {
+            return None;
+        }
+        let dest = place_visible(bounds, crop.offset(m.left, m.top), letterbox(bounds.size(), output));
+        Some((crop, dest))
+    }
+}
+
+enum View {
+    Closed,
+    Blank,
+    Show { bounds: Rect, monitor: Monitor },
+}
+
+fn view(request: &Request) -> View {
+    match &request.target {
+        Target::Area(area) => View::Show {
+            bounds: area.intersect(request.monitor.rect),
+            monitor: request.monitor,
+        },
+        Target::Window(window) => match window.look() {
+            Seen::Closed => View::Closed,
+            Seen::Minimized => View::Blank,
+            Seen::Shown { bounds, monitor } => View::Show { bounds, monitor },
+        },
+    }
+}
+
 fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(), String> {
     let _lock = Lock::acquire().ok_or("another recording is in progress")?;
     std::fs::create_dir_all(&request.dir).map_err(|e| format!("cannot create {}: {e}", request.dir.display()))?;
     if output::free_space(&request.dir).is_some_and(|free| free < disk::MIN_FREE_TO_START) {
         return Err("less than 1 GB is free on the output drive".into());
     }
+    let View::Show { bounds, monitor } = view(request) else {
+        return Err("the window is minimized or closed".into());
+    };
+    if bounds.width() < 2 || bounds.height() < 2 {
+        return Err("the area to record is empty".into());
+    }
     // The capture item does not need the device; making both at once shortens the start.
-    let monitor = request.monitor.handle.0 as isize;
-    let item = std::thread::spawn(move || Capture::item(HMONITOR(monitor as _)));
-    let gpu = d3d::device_for_monitor(request.monitor.handle).map_err(fail("graphics device"))?;
+    let handle = monitor.handle.0 as isize;
+    let item = std::thread::spawn(move || Capture::item(HMONITOR(handle as _)));
+    let gpu = d3d::device_for_monitor(monitor.handle).map_err(fail("graphics device"))?;
     out.adapter = gpu.adapter.clone();
     let item = item
         .join()
         .map_err(|_| "the capture thread crashed".to_string())?
         .map_err(fail("screen capture"))?;
-    let capture = Capture::start(&gpu, &item).map_err(fail("screen capture"))?;
-    let (m, a) = (request.monitor.rect, request.area);
-    let crop = Rect::new(
-        (a.left - m.left).max(0),
-        (a.top - m.top).max(0),
-        (a.right - m.left).min(capture.size.width as i32),
-        (a.bottom - m.top).min(capture.size.height as i32),
-    );
-    if crop.width() < 2 || crop.height() < 2 {
-        return Err("the area to record is empty".into());
-    }
-    let size = output_size(crop.size(), request.quality);
+    let size = output_size(bounds.size(), request.quality);
     (out.width, out.height) = (size.width, size.height);
-    let converter = Converter::new(
-        &gpu,
-        capture.size,
-        size,
-        request.fps,
-        crop,
-        letterbox(crop.size(), size),
-    )
-    .map_err(fail("video processor"))?;
-    let slots = (0..3)
+    let mut source = Source::open(&gpu, monitor, &item, size, request.fps)?;
+    let mut slots = (0..3)
         .map(|_| {
             let texture = video::nv12_texture(&gpu, size)?;
-            let view = converter.output_view(&texture)?;
+            let view = source.converter.output_view(&texture)?;
             Ok(Slot {
                 texture,
                 view,
@@ -200,7 +248,7 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     };
     out.encoder = encoder.info.name.clone();
     out.hardware = encoder.info.hardware;
-    let looped = encode_loop(request, stop, out, &gpu, &capture, &converter, &slots, &encoder);
+    let looped = encode_loop(request, stop, out, &gpu, &mut source, &mut slots, &encoder, size);
     if let Err(e) = encoder.finish() {
         let _ = std::fs::remove_file(&part);
         return Err(looped.err().unwrap_or_else(|| fail("saving the video")(e)));
@@ -212,23 +260,57 @@ fn record(request: &Request, stop: &AtomicBool, out: &mut Outcome) -> Result<(),
     looped
 }
 
+/// Follows the target for this frame: switches monitors and updates the crop. Returns None when the
+/// recorded window was closed, otherwise whether the frame is blank.
+fn follow(
+    request: &Request,
+    gpu: &Gpu,
+    source: &mut Source,
+    slots: &mut [Slot],
+    size: Size,
+) -> Result<Option<bool>, String> {
+    let (bounds, monitor) = match view(request) {
+        View::Closed => return Ok(None),
+        View::Blank => return Ok(Some(true)),
+        View::Show { bounds, monitor } => (bounds, monitor),
+    };
+    if monitor.handle != source.monitor.handle {
+        let item = Capture::item(monitor.handle).map_err(fail("screen capture"))?;
+        *source = Source::open(gpu, monitor, &item, size, request.fps)?;
+        for slot in slots.iter_mut() {
+            slot.view = source
+                .converter
+                .output_view(&slot.texture)
+                .map_err(fail("video buffers"))?;
+        }
+    }
+    Ok(Some(match source.place(bounds, size) {
+        Some((crop, dest)) => {
+            source.converter.set_rects(crop, dest);
+            false
+        }
+        None => true,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_loop(
     request: &Request,
     stop: &AtomicBool,
     out: &mut Outcome,
     gpu: &Gpu,
-    capture: &Capture,
-    converter: &Converter,
-    slots: &[Slot],
+    source: &mut Source,
+    slots: &mut [Slot],
     encoder: &Encoder,
+    size: Size,
 ) -> Result<(), String> {
     let timer = Timer::new()?;
     let fps = u64::from(request.fps);
     let time_of = |tick: u64| (tick * 10_000_000 / fps) as i64;
     let waiting = Instant::now();
-    while !capture
-        .copy_latest(gpu, &converter.source)
+    while !source
+        .capture
+        .copy_latest(gpu, &source.converter.source)
         .map_err(fail("screen capture"))?
     {
         if stop.load(Ordering::Acquire) {
@@ -250,14 +332,22 @@ fn encode_loop(
             out.dropped += due - tick;
             tick = due;
         }
+        let Some(blank) = follow(request, gpu, source, slots, size)? else {
+            out.end = End::WindowClosed;
+            return Ok(());
+        };
         if tick > 0 {
-            capture
-                .copy_latest(gpu, &converter.source)
+            source
+                .capture
+                .copy_latest(gpu, &source.converter.source)
                 .map_err(fail("screen capture"))?;
         }
         match slots.iter().find(|s| s.free.load(Ordering::Acquire)) {
             Some(slot) => {
-                converter.convert(&slot.view).map_err(fail("video processor"))?;
+                source
+                    .converter
+                    .convert(&slot.view, blank)
+                    .map_err(fail("video processor"))?;
                 let time = time_of(tick);
                 encoder
                     .write(&slot.texture, time, time_of(tick + 1) - time, &slot.free)

@@ -33,6 +33,19 @@ impl Rect {
     pub fn size(self) -> Size {
         Size::new(self.width().max(0) as u32, self.height().max(0) as u32)
     }
+
+    pub fn intersect(self, other: Rect) -> Rect {
+        Rect::new(
+            self.left.max(other.left),
+            self.top.max(other.top),
+            self.right.min(other.right),
+            self.bottom.min(other.bottom),
+        )
+    }
+
+    pub fn offset(self, dx: i32, dy: i32) -> Rect {
+        Rect::new(self.left + dx, self.top + dy, self.right + dx, self.bottom + dy)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -122,6 +135,20 @@ pub fn letterbox(src: Size, dst: Size) -> Rect {
     Rect::new(left as i32, top as i32, (left + w) as i32, (top + h) as i32)
 }
 
+/// Where the `visible` part of `window` lands when the whole window is scaled into `dest`, so a
+/// partly off-screen window keeps its place and proportions and the missing part stays black.
+pub fn place_visible(window: Rect, visible: Rect, dest: Rect) -> Rect {
+    let scale = |v: i32, from: i32, span: i32, to: i32, out: i32| {
+        to + (i64::from(v - from) * i64::from(out) / i64::from(span.max(1))) as i32
+    };
+    Rect::new(
+        scale(visible.left, window.left, window.width(), dest.left, dest.width()),
+        scale(visible.top, window.top, window.height(), dest.top, dest.height()),
+        scale(visible.right, window.left, window.width(), dest.left, dest.width()),
+        scale(visible.bottom, window.top, window.height(), dest.top, dest.height()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +192,22 @@ mod tests {
             letterbox(Size::new(500, 1000), Size::new(1000, 1000)),
             Rect::new(250, 0, 750, 1000)
         );
+    }
+
+    #[test]
+    fn visible_part_of_a_window_keeps_its_place() {
+        let window = Rect::new(-200, 100, 800, 600);
+        let dest = Rect::new(0, 0, 1000, 500);
+        let cases = [
+            (window, dest),
+            // Left 200 px off the monitor: the first fifth of the frame stays black.
+            (Rect::new(0, 100, 800, 600), Rect::new(200, 0, 1000, 500)),
+            // The same window scaled to half size and letterboxed.
+            (Rect::new(0, 100, 800, 350), Rect::new(100, 50, 500, 175)),
+        ];
+        let half = Rect::new(0, 50, 500, 300);
+        assert_eq!(place_visible(window, cases[0].0, cases[0].1), cases[0].1);
+        assert_eq!(place_visible(window, cases[1].0, dest), cases[1].1);
+        assert_eq!(place_visible(window, cases[2].0, half), cases[2].1);
     }
 }

@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FILETIME, HANDLE, POINT};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MoveWindow, SW_MINIMIZE, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+};
 
 use crate::Status;
 use crate::decode;
@@ -58,20 +61,16 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
         let _ = GetMonitorInfoW(handle, &mut info);
         info.rcMonitor
     };
-    let config = dir.join("recwren.ini");
-    let ini = format!(
-        "[capture]\ndesktop_taskbar=1\n\n[output]\nfps={FPS}\ndir={}\n",
-        dir.display()
-    );
-    if let Err(e) = std::fs::write(&config, ini) {
-        return Status::Failed(e.to_string());
-    }
+    let config = match write_config(dir) {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e),
+    };
     unsafe {
         let _ = SetCursorPos((monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2);
     }
     let pattern = Pattern::show(monitor);
     std::thread::sleep(Duration::from_millis(500));
-    let run = record(exe, &config, dir);
+    let run = record(exe, &config, dir, "desktop", SECONDS);
     drop(pattern);
     let run = match run {
         Ok(run) => run,
@@ -148,17 +147,26 @@ pub fn check(exe: &Path, dir: &Path) -> Status {
     }
 }
 
-fn record(exe: &Path, config: &Path, dir: &Path) -> Result<Run, String> {
+fn write_config(dir: &Path) -> Result<PathBuf, String> {
+    let config = dir.join("recwren.ini");
+    let ini = format!(
+        "[capture]
+desktop_taskbar=1
+
+[output]
+fps={FPS}
+dir={}
+",
+        dir.display()
+    );
+    std::fs::write(&config, ini).map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+fn record(exe: &Path, config: &Path, dir: &Path, mode: &str, seconds: u32) -> Result<Run, String> {
     let started = Instant::now();
     let mut child = Command::new(exe)
-        .args([
-            "record",
-            "desktop",
-            "--seconds",
-            &SECONDS.to_string(),
-            "--json",
-            "--config",
-        ])
+        .args(["record", mode, "--seconds", &seconds.to_string(), "--json", "--config"])
         .arg(config)
         .stdout(Stdio::piped())
         .spawn()
@@ -174,7 +182,7 @@ fn record(exe: &Path, config: &Path, dir: &Path) -> Result<Run, String> {
             .ok()
     });
     let handle = HANDLE(child.as_raw_handle());
-    let deadline = started + Duration::from_secs(u64::from(SECONDS) + 30);
+    let deadline = started + Duration::from_secs(u64::from(seconds) + 30);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -277,6 +285,167 @@ fn analyze(file: &Path) -> windows::core::Result<Analysis> {
         }
     })?;
     Ok(a)
+}
+
+const WINDOW_SECONDS: u32 = 10;
+const WINDOW_START: RECT = RECT {
+    left: 100,
+    top: 100,
+    right: 900,
+    bottom: 700,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    /// The pattern at its original size.
+    Original,
+    /// The pattern after it got wider, scaled down between black bars.
+    Letterboxed,
+    Black,
+    Other,
+}
+
+/// Window mode: the recording follows a moved window, letterboxes it after a resize, turns black while
+/// it is minimized and stops when it is closed.
+pub fn check_window(exe: &Path, dir: &Path) -> Status {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let config = match write_config(dir) {
+        Ok(c) => c,
+        Err(e) => return Status::Failed(e),
+    };
+    let pattern = Pattern::show(WINDOW_START);
+    let hwnd = pattern.window();
+    unsafe {
+        // Windows only lets the process that got the last input take the foreground.
+        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        let _ = SetForegroundWindow(hwnd);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let window = hwnd.0 as isize;
+    let steps = std::thread::spawn(move || {
+        let hwnd = HWND(window as _);
+        let at = |s: f32| std::thread::sleep(Duration::from_secs_f32(s));
+        unsafe {
+            at(2.5);
+            let _ = MoveWindow(hwnd, 300, 200, 800, 600, true);
+            at(2.0);
+            let _ = MoveWindow(hwnd, 300, 200, 1000, 600, true);
+            at(2.0);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            at(1.5);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            at(1.5);
+        }
+    });
+    let run = std::thread::scope(|s| {
+        let run = s.spawn(|| record(exe, &config, dir, "window", WINDOW_SECONDS));
+        let _ = steps.join();
+        drop(pattern);
+        run.join()
+            .unwrap_or_else(|_| Err("the recording thread crashed".into()))
+    });
+    let run = match run {
+        Ok(run) => run,
+        Err(e) => return Status::Failed(e),
+    };
+    let field = |key| json_field(&run.json, key).unwrap_or_default();
+    if field("error") != "null" || field("file") == "null" {
+        return Status::Failed(run.json);
+    }
+    let file = PathBuf::from(unescape(field("file").trim_matches('"')));
+    let mut size = (0, 0);
+    let mut looks = Vec::new();
+    let mut backwards = 0;
+    let mut previous = None;
+    let decoded = decode::frames(&file, |f| {
+        size = (f.width, f.height);
+        let (look, value) = look(f);
+        if let Some(v) = value {
+            backwards += u32::from(previous.is_some_and(|p| v < p));
+            previous = Some(v);
+        }
+        looks.push(look);
+    });
+    let _ = std::fs::remove_file(&file);
+    if let Err(e) = decoded {
+        return Status::Failed(format!("decode failed: {e}"));
+    }
+    let other = looks.iter().filter(|&&l| l == Look::Other).count();
+    let mut runs: Vec<(Look, usize)> = Vec::new();
+    for &l in &looks {
+        match runs.last_mut() {
+            Some((last, n)) if *last == l => *n += 1,
+            _ => runs.push((l, 1)),
+        }
+    }
+    let mut phases: Vec<Look> = Vec::new();
+    for (l, n) in runs {
+        if l != Look::Other && n >= 5 && phases.last() != Some(&l) {
+            phases.push(l);
+        }
+    }
+    let expected = [Look::Original, Look::Letterboxed, Look::Black, Look::Letterboxed];
+    let detail = format!(
+        "{}x{}, {} frames, end {}, phases {phases:?}, {other} in transition, {backwards} backwards",
+        size.0,
+        size.1,
+        looks.len(),
+        field("end"),
+    );
+    let mut failures = Vec::new();
+    if size != (800, 600) {
+        failures.push("size differs from the window's size when recording started");
+    }
+    if field("end") != "\"window-closed\"" {
+        failures.push("closing the window did not stop the recording");
+    }
+    if phases != expected {
+        failures.push("expected the window, then letterboxed, black while minimized, letterboxed");
+    }
+    if other * 10 > looks.len() || backwards > 0 {
+        failures.push("too many frames that are not the window, or frames going backwards");
+    }
+    if failures.is_empty() {
+        Status::Passed(detail)
+    } else {
+        Status::Failed(format!("{}\n{detail}", failures.join("; ")))
+    }
+}
+
+fn look(f: &decode::Frame) -> (Look, Option<u32>) {
+    let level = |(x, y): (i32, i32)| {
+        let (r, g, b) = f.pixel(x, y);
+        (u32::from(r) + u32::from(g) + u32::from(b)) / 3
+    };
+    let background = |p| (40..90).contains(&level(p));
+    let probes = [(5, 5), (400, 300), (795, 595), (5, 595), (795, 5), (200, 300)];
+    if probes.iter().all(|&p| level(p) < 25) {
+        return (Look::Black, None);
+    }
+    // 1000x600 scaled into 800x600 is 800x480 with 60 px bars above and below.
+    let scaled = |(x, y): (i32, i32)| (x * 4 / 5, 60 + y * 4 / 5);
+    if background((5, 5)) {
+        barcode(level).map_or((Look::Other, None), |v| (Look::Original, Some(v)))
+    } else if level((5, 5)) < 25 && background((5, 70)) {
+        barcode(|p| level(scaled(p))).map_or((Look::Other, None), |v| (Look::Letterboxed, Some(v)))
+    } else {
+        (Look::Other, None)
+    }
+}
+
+fn barcode(level: impl Fn((i32, i32)) -> u32) -> Option<u32> {
+    let mut value = 0;
+    for bit in 0..BITS {
+        match level(pattern::bit_center(bit)) {
+            l if l > 190 => value |= 1 << (BITS - 1 - bit),
+            l if l < 65 => {}
+            _ => return None,
+        }
+    }
+    Some(pattern::from_gray(value))
 }
 
 /// The raw value of `key` in a flat JSON object.

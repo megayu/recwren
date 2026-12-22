@@ -8,16 +8,12 @@ use recwren_core::recorder_state::Mode;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 use super::recorder::{self, End, Outcome};
-use super::{config, desktop_request};
+use super::{config, request_for};
 
 pub fn run(mode: Mode, seconds: u32, config_file: Option<&str>, json: bool) -> i32 {
-    if mode != Mode::Desktop {
-        eprintln!("recwren: only desktop recording is implemented so far");
-        return exit::FAILURE;
-    }
     let settings = config::load(config_file);
     let lang = Lang::from_langid(unsafe { GetUserDefaultUILanguage() });
-    let request = match desktop_request(&settings, settings.desktop_taskbar, lang, Instant::now()) {
+    let request = match request_for(mode, &settings, settings.desktop_taskbar, lang, Instant::now()) {
         Ok(mut request) => {
             request.max_duration = Some(Duration::from_secs(u64::from(seconds)));
             request
@@ -63,6 +59,7 @@ fn end_name(end: End) -> &'static str {
         End::Stopped => "stopped",
         End::Duration => "duration",
         End::DiskLow => "disk-low",
+        End::WindowClosed => "window-closed",
         End::Failed => "failed",
     }
 }
