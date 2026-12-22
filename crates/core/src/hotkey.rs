@@ -63,7 +63,7 @@ impl Action {
             Action::Region => b'R',
         };
         Hotkey {
-            mods: CTRL | WIN,
+            mods: CTRL | ALT,
             vk: u16::from(key),
         }
     }
@@ -173,6 +173,6 @@ mod tests {
             assert_eq!(Hotkey::parse(input), Err(err), "{input}");
         }
         let defaults: Vec<String> = Action::ALL.iter().map(|a| a.default_hotkey().to_string()).collect();
-        assert_eq!(defaults, ["Ctrl+Win+M", "Ctrl+Win+W", "Ctrl+Win+R"]);
+        assert_eq!(defaults, ["Ctrl+Alt+M", "Ctrl+Alt+W", "Ctrl+Alt+R"]);
     }
 }
