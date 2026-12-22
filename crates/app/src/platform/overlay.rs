@@ -130,12 +130,15 @@ pub fn prepare() -> Option<Prepared> {
     }
 }
 
+/// Keycap text size as a share of the keycap height.
+pub const KEY_TEXT: f32 = 0.54;
+
 pub fn text_format(write: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
         write.CreateTextFormat(
             w!("Segoe UI"),
             None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
@@ -439,7 +442,7 @@ impl Overlay {
             factory,
             write,
         } = prepared;
-        let format = text_format(&write, cap as f32 * 0.48)?;
+        let format = text_format(&write, cap as f32 * KEY_TEXT)?;
         let bar = Layer::new(gpu, &factory, Size::new(frame.width, cap as u32))?;
         Ok(Overlay {
             keycaps: Keycaps::new(&options.hotkeys, options.max, options.linger_ms),
@@ -600,16 +603,25 @@ pub struct Keys<'a> {
 pub fn paint_keycaps(target: &ID2D1RenderTarget, keys: &Keys, shown: &[Shown], in_frame: bool) -> Result<i32> {
     let cap = keys.cap;
     let (gap, pad) = (cap / 5, cap * 3 / 10);
+    let size = cap as f32 * KEY_TEXT;
     let mut caps = Vec::with_capacity(shown.len());
     for s in shown {
-        let text: Vec<u16> = s.text.encode_utf16().collect();
-        unsafe {
-            let layout = keys.write.CreateTextLayout(&text, keys.format, 10_000.0, cap as f32)?;
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            let width = (metrics.widthIncludingTrailingWhitespace.ceil() as i32 + 2 * pad).max(cap);
-            caps.push((layout, metrics, width));
+        let mut runs = Vec::new();
+        for part in split_arrows(&s.text) {
+            runs.push(match part {
+                Part::Text(text) => unsafe {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    let layout = keys.write.CreateTextLayout(&text, keys.format, 10_000.0, cap as f32)?;
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut metrics)?;
+                    Run::Text(layout, metrics)
+                },
+                Part::Arrow(dir) => Run::Arrow(dir),
+            });
         }
+        let advance: f32 = runs.iter().map(|r| r.width(size)).sum();
+        let width = (advance.ceil() as i32 + 2 * pad).max(cap);
+        caps.push((runs, advance, width));
     }
     let widths: Vec<i32> = caps.iter().map(|c| c.2).collect();
     let first = first_fitting(&widths, gap, keys.frame.width as i32 - 2 * keys.margin);
@@ -625,8 +637,9 @@ pub fn paint_keycaps(target: &ID2D1RenderTarget, keys: &Keys, shown: &[Shown], i
     let (back, back_alpha, fore) = colors(keys.options);
     let stroke = (cap as f32 / 20.0).max(1.0);
     unsafe {
+        let factory = target.GetFactory()?;
         let brush = target.CreateSolidColorBrush(&rgba(back, 1.0), None)?;
-        for ((layout, metrics, width), s) in caps.iter().zip(&shown[first..]) {
+        for ((runs, advance, width), s) in caps.iter().zip(&shown[first..]) {
             let (left, right) = (x as f32, (x + width) as f32);
             let shape = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -654,13 +667,107 @@ pub fn paint_keycaps(target: &ID2D1RenderTarget, keys: &Keys, shown: &[Shown], i
                 target.DrawRoundedRectangle(&inset, &brush, stroke, None);
             }
             brush.SetColor(&rgba(fore, s.alpha));
-            let origin = Vector2 {
-                x: left + (*width as f32 - metrics.widthIncludingTrailingWhitespace) / 2.0,
-                y: y + (cap as f32 - metrics.height) / 2.0,
+            let mut at = left + (*width as f32 - advance) / 2.0;
+            let middle = y + cap as f32 / 2.0;
+            let line = runs.iter().find_map(|r| match r {
+                Run::Text(_, metrics) => Some(metrics.height),
+                Run::Arrow(_) => None,
+            });
+            // Next to text an arrow sits on the math axis like `+`, 0.128 em below the line box
+            // centre in Segoe UI Bold.
+            let (top, axis) = match line {
+                Some(height) => (middle - height / 2.0, middle + size * 0.128),
+                None => (y, middle),
             };
-            target.DrawTextLayout(origin, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            for run in runs {
+                match run {
+                    Run::Text(layout, ..) => {
+                        let origin = Vector2 { x: at, y: top };
+                        target.DrawTextLayout(origin, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                    Run::Arrow(dir) => {
+                        let centre = (at + run.width(size) / 2.0, axis);
+                        target.FillGeometry(&arrow(&factory, centre, size, *dir)?, &brush, None);
+                    }
+                }
+                at += run.width(size);
+            }
             x += width + gap;
         }
     }
     Ok(top)
+}
+
+enum Part<'a> {
+    Text(&'a str),
+    /// Unit direction in frame coordinates (y down).
+    Arrow((f32, f32)),
+}
+
+/// Splits a keycap label into text and arrows. Font arrows are much thinner than bold text, so
+/// arrows are drawn as shapes instead.
+fn split_arrows(text: &str) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let dir = match c {
+            '←' => (-1.0, 0.0),
+            '→' => (1.0, 0.0),
+            '↑' => (0.0, -1.0),
+            '↓' => (0.0, 1.0),
+            _ => continue,
+        };
+        if start < i {
+            parts.push(Part::Text(&text[start..i]));
+        }
+        parts.push(Part::Arrow(dir));
+        start = i + c.len_utf8();
+    }
+    if start < text.len() {
+        parts.push(Part::Text(&text[start..]));
+    }
+    parts
+}
+
+enum Run {
+    Text(IDWriteTextLayout, DWRITE_TEXT_METRICS),
+    Arrow((f32, f32)),
+}
+
+impl Run {
+    fn width(&self, size: f32) -> f32 {
+        match self {
+            Run::Text(_, metrics) => metrics.widthIncludingTrailingWhitespace,
+            Run::Arrow(_) => size * 0.82,
+        }
+    }
+}
+
+/// A filled arrow centred on `centre`, with a stem as thick as the bold text of `size`.
+fn arrow(factory: &ID2D1Factory, centre: (f32, f32), size: f32, (ux, uy): (f32, f32)) -> Result<ID2D1PathGeometry> {
+    let (length, stem, head_width, head_length) = (size * 0.78, size * 0.15, size * 0.3, size * 0.34);
+    let (px, py) = (-uy, ux);
+    let at = |along: f32, across: f32| Vector2 {
+        x: centre.0 + ux * along + px * across,
+        y: centre.1 + uy * along + py * across,
+    };
+    let (tail, base) = (-length / 2.0, length / 2.0 - head_length);
+    let points = [
+        at(tail, -stem / 2.0),
+        at(base, -stem / 2.0),
+        at(base, -head_width),
+        at(length / 2.0, 0.0),
+        at(base, head_width),
+        at(base, stem / 2.0),
+        at(tail, stem / 2.0),
+    ];
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&points[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
 }

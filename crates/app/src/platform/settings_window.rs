@@ -1681,7 +1681,7 @@ impl Preview {
         let options = overlay_options(settings, lang);
         let cap = cap_height(options.size, frame);
         if self.format.as_ref().is_none_or(|(size, _)| *size != cap) {
-            self.format = Some((cap, overlay::text_format(&self.write, cap as f32 * 0.48)?));
+            self.format = Some((cap, overlay::text_format(&self.write, cap as f32 * overlay::KEY_TEXT)?));
         }
         let Some((_, format)) = &self.format else { return Ok(()) };
         let (w, h) = (frame.width as f32, frame.height as f32);
