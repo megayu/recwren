@@ -11,7 +11,7 @@ use recwren_core::hotkey::{ALT, Action, CTRL, Hotkey, SHIFT, WIN};
 use recwren_core::keycaps::{Input, Keycaps};
 use recwren_core::lang::Lang;
 use recwren_core::overlay_layout::cap_height;
-use recwren_core::settings::{Anchor, KeySize, OPACITY_RANGE, Settings, Theme};
+use recwren_core::settings::{Anchor, KeySize, LINGER_RANGE, MARGIN_RANGE, MAX_RANGE, OPACITY_RANGE, Settings, Theme};
 use recwren_core::update;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
@@ -95,10 +95,6 @@ const ID_HINT: i32 = 300;
 /// Labels of the key options, disabled with them.
 const ID_KEY_LABEL: i32 = 400;
 
-const MAX_RANGE: (u32, u32) = (3, 12);
-const MARGIN_RANGE: (u32, u32) = (2, 20);
-/// Display time in half seconds.
-const LINGER_RANGE: (u32, u32) = (2, 10);
 const QUALITIES: [Quality; 3] = [Quality::Clear, Quality::Balanced, Quality::Small];
 const SIZES: [KeySize; 3] = [KeySize::Small, KeySize::Medium, KeySize::Large];
 const THEMES: [Theme; 4] = [Theme::Dark, Theme::Light, Theme::Yellow, Theme::Custom];
@@ -731,7 +727,7 @@ unsafe fn init_controls(lang: Lang) {
         };
         range(ID_MARGIN, MARGIN_RANGE);
         range(ID_OPACITY, OPACITY_RANGE);
-        range(ID_LINGER, LINGER_RANGE);
+        range(ID_LINGER, (LINGER_RANGE.0 / 500, LINGER_RANGE.1 / 500));
         send(item(ID_OPACITY), TBM_SETPAGESIZE, 0, 10);
         send(
             item(ID_MAX_UPDOWN),

@@ -44,13 +44,6 @@ impl Anchor {
         Anchor::BottomCenter,
         Anchor::BottomRight,
     ];
-
-    pub fn name(self) -> &'static str {
-        ANCHORS
-            .iter()
-            .find(|(_, a)| *a == self)
-            .map_or("bottom-center", |(n, _)| n)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +62,41 @@ pub enum Theme {
     Custom,
 }
 
+const SIZES: [(&str, KeySize); 3] = [("s", KeySize::Small), ("m", KeySize::Medium), ("l", KeySize::Large)];
+
+const THEMES: [(&str, Theme); 4] = [
+    ("dark", Theme::Dark),
+    ("light", Theme::Light),
+    ("yellow", Theme::Yellow),
+    ("custom", Theme::Custom),
+];
+
+const QUALITIES: [(&str, Quality); 3] = [
+    ("clear", Quality::Clear),
+    ("balanced", Quality::Balanced),
+    ("small", Quality::Small),
+];
+
+const LANGS: [(&str, Option<Lang>); 3] = [("auto", None), ("zh", Some(Lang::Zh)), ("en", Some(Lang::En))];
+
+/// The value named `name` in an INI value table.
+fn named<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+    table.iter().find(|(n, _)| *n == name).map(|&(_, v)| v)
+}
+
+/// The INI name of `value`; every table lists all values.
+fn name_of<T: PartialEq>(table: &[(&'static str, T)], value: T) -> String {
+    table
+        .iter()
+        .find(|(_, v)| *v == value)
+        .map_or_else(String::new, |(n, _)| (*n).to_string())
+}
+
+/// Ranges the settings window offers; INI values outside them fall back to the default.
+pub const MARGIN_RANGE: (u32, u32) = (2, 20);
 pub const OPACITY_RANGE: (u32, u32) = (30, 100);
+pub const MAX_RANGE: (u32, u32) = (3, 12);
+pub const LINGER_RANGE: (u32, u32) = (1000, 5000);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -175,53 +202,20 @@ pub fn parse(text: &str) -> Loaded {
             ("capture", "system_audio") => s.system_audio = flag(s.system_audio),
             ("capture", "microphone") => s.microphone = flag(s.microphone),
             ("keys", "enabled") => s.keys_enabled = flag(s.keys_enabled),
-            ("keys", "anchor") => {
-                if let Some(&(_, a)) = ANCHORS.iter().find(|(n, _)| *n == value) {
-                    s.keys_anchor = a;
-                }
-            }
-            ("keys", "margin_pct") => s.keys_margin_pct = number(s.keys_margin_pct, 0, 20),
-            ("keys", "size") => {
-                s.keys_size = match value {
-                    "s" => KeySize::Small,
-                    "m" => KeySize::Medium,
-                    "l" => KeySize::Large,
-                    _ => s.keys_size,
-                }
-            }
-            ("keys", "theme") => {
-                s.keys_theme = match value {
-                    "dark" => Theme::Dark,
-                    "light" => Theme::Light,
-                    "yellow" => Theme::Yellow,
-                    "custom" => Theme::Custom,
-                    _ => s.keys_theme,
-                }
-            }
+            ("keys", "anchor") => s.keys_anchor = named(&ANCHORS, value).unwrap_or(s.keys_anchor),
+            ("keys", "margin_pct") => s.keys_margin_pct = number(s.keys_margin_pct, MARGIN_RANGE.0, MARGIN_RANGE.1),
+            ("keys", "size") => s.keys_size = named(&SIZES, value).unwrap_or(s.keys_size),
+            ("keys", "theme") => s.keys_theme = named(&THEMES, value).unwrap_or(s.keys_theme),
             ("keys", "bg") => s.keys_bg = color(value).unwrap_or(s.keys_bg),
             ("keys", "fg") => s.keys_fg = color(value).unwrap_or(s.keys_fg),
             ("keys", "opacity") => s.keys_opacity = number(s.keys_opacity, OPACITY_RANGE.0, OPACITY_RANGE.1),
-            ("keys", "max") => s.keys_max = number(s.keys_max, 1, 20),
-            ("keys", "linger_ms") => s.keys_linger_ms = number(s.keys_linger_ms, 500, 10_000),
+            ("keys", "max") => s.keys_max = number(s.keys_max, MAX_RANGE.0, MAX_RANGE.1),
+            ("keys", "linger_ms") => s.keys_linger_ms = number(s.keys_linger_ms, LINGER_RANGE.0, LINGER_RANGE.1),
             ("mouse", "click_ripple") => s.click_ripple = flag(s.click_ripple),
-            ("output", "quality") => {
-                s.quality = match value {
-                    "clear" => Quality::Clear,
-                    "balanced" => Quality::Balanced,
-                    "small" => Quality::Small,
-                    _ => s.quality,
-                }
-            }
+            ("output", "quality") => s.quality = named(&QUALITIES, value).unwrap_or(s.quality),
             ("output", "fps") => s.fps = if value == "60" { 60 } else { 30 },
             ("output", "dir") => s.dir = value.to_string(),
-            ("ui", "lang") => {
-                s.lang = match value {
-                    "auto" => None,
-                    "zh" => Some(Lang::Zh),
-                    "en" => Some(Lang::En),
-                    _ => s.lang,
-                }
-            }
+            ("ui", "lang") => s.lang = named(&LANGS, value).unwrap_or(s.lang),
             ("state", "last_region") => s.last_region = value.to_string(),
             _ => {}
         }
@@ -249,46 +243,25 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
     for (action, hotkey) in Action::ALL.iter().zip(&s.hotkeys) {
         out.push(("hotkeys", action.name(), hotkey.to_string()));
     }
-    let size = match s.keys_size {
-        KeySize::Small => "s",
-        KeySize::Medium => "m",
-        KeySize::Large => "l",
-    };
-    let theme = match s.keys_theme {
-        Theme::Dark => "dark",
-        Theme::Light => "light",
-        Theme::Yellow => "yellow",
-        Theme::Custom => "custom",
-    };
-    let quality = match s.quality {
-        Quality::Clear => "clear",
-        Quality::Balanced => "balanced",
-        Quality::Small => "small",
-    };
-    let lang = match s.lang {
-        None => "auto",
-        Some(Lang::Zh) => "zh",
-        Some(Lang::En) => "en",
-    };
     out.extend([
         ("capture", "desktop_taskbar", flag(s.desktop_taskbar)),
         ("capture", "system_audio", flag(s.system_audio)),
         ("capture", "microphone", flag(s.microphone)),
         ("keys", "enabled", flag(s.keys_enabled)),
-        ("keys", "anchor", s.keys_anchor.name().to_string()),
+        ("keys", "anchor", name_of(&ANCHORS, s.keys_anchor)),
         ("keys", "margin_pct", s.keys_margin_pct.to_string()),
-        ("keys", "size", size.to_string()),
-        ("keys", "theme", theme.to_string()),
+        ("keys", "size", name_of(&SIZES, s.keys_size)),
+        ("keys", "theme", name_of(&THEMES, s.keys_theme)),
         ("keys", "bg", format!("#{:06X}", s.keys_bg)),
         ("keys", "fg", format!("#{:06X}", s.keys_fg)),
         ("keys", "opacity", s.keys_opacity.to_string()),
         ("keys", "max", s.keys_max.to_string()),
         ("keys", "linger_ms", s.keys_linger_ms.to_string()),
         ("mouse", "click_ripple", flag(s.click_ripple)),
-        ("output", "quality", quality.to_string()),
+        ("output", "quality", name_of(&QUALITIES, s.quality)),
         ("output", "fps", s.fps.to_string()),
         ("output", "dir", s.dir.clone()),
-        ("ui", "lang", lang.to_string()),
+        ("ui", "lang", name_of(&LANGS, s.lang)),
         ("state", "last_region", s.last_region.clone()),
     ]);
     out
