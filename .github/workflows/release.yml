@@ -1,0 +1,33 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - name: Fast layer
+        shell: bash
+        run: cargo xtask verify
+      - name: Build
+        shell: bash
+        run: cargo xtask dist
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="target/dist/${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "$dir/recwren.exe" "$dir/recwren.exe.sha256" \
+            --title "Recwren ${GITHUB_REF_NAME#v}" --generate-notes

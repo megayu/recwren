@@ -290,8 +290,8 @@ fn sha256(path: &Path) -> Option<String> {
     (hash.len() == 64).then(|| hash.to_lowercase())
 }
 
-/// Builds the release exe once and puts it with its SHA-256 under target/dist/<version>; the real
-/// layer is then run on that file with `--exe`, and the same file is published.
+/// Builds the release exe once and puts it with its SHA-256 under target/dist/<version>; the
+/// release workflow publishes that file as is.
 fn dist() -> ExitCode {
     if !matches!(
         cargo(&["build", "--release", "--package", "recwren", "--quiet"]),
