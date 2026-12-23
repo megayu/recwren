@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::core::{Error, Interface, PCSTR, Result, s, w};
 
 use super::d3d::Gpu;
-use super::input::Event;
+use super::input::{Button, Event};
 use super::video;
 
 const HLSL: &str = r"
@@ -409,8 +409,12 @@ pub const RIPPLE_MS: u64 = 300;
 
 /// A click ring `progress` (0 to 1) into its life, for keycaps `cap` pixels high: radius, stroke width,
 /// colour and opacity. Shared with the settings preview.
-pub fn ripple(progress: f32, cap: f32, right: bool) -> (f32, f32, [f32; 3], f32) {
-    let color = if right { [1.0, 0.55, 0.1] } else { [0.15, 0.55, 1.0] };
+pub fn ripple(progress: f32, cap: f32, button: Button) -> (f32, f32, [f32; 3], f32) {
+    let color = match button {
+        Button::Left => [0.15, 0.55, 1.0],
+        Button::Right => [1.0, 0.55, 0.1],
+        Button::Middle => [0.2, 0.8, 0.3],
+    };
     (
         cap * 0.45 * (0.4 + 0.6 * progress),
         (cap / 18.0).max(2.0),
@@ -423,7 +427,7 @@ const RIPPLE_LIMIT: usize = 16;
 struct Ripple {
     x: f32,
     y: f32,
-    right: bool,
+    button: Button,
     at: u64,
 }
 
@@ -486,10 +490,10 @@ impl Overlay {
                 let input = if down { Input::Down(vk) } else { Input::Up(vk) };
                 self.keycaps.input(input, self.ms(at));
             }
-            Event::Click { right, x, y, at } if self.options.clicks => {
+            Event::Click { button, x, y, at } if self.options.clicks => {
                 if let Some((x, y)) = map(x, y) {
                     let at = self.ms(at);
-                    self.ripples.push_back(Ripple { x, y, right, at });
+                    self.ripples.push_back(Ripple { x, y, button, at });
                     if self.ripples.len() > RIPPLE_LIMIT {
                         self.ripples.pop_front();
                     }
@@ -522,8 +526,8 @@ impl Overlay {
             });
         }
         for r in &self.ripples {
-            let (radius, stroke, c, a) = ripple((now - r.at) as f32 / RIPPLE_MS as f32, cap as f32, r.right);
-            let half = ripple(1.0, cap as f32, r.right).0 + 2.0;
+            let (radius, stroke, c, a) = ripple((now - r.at) as f32 / RIPPLE_MS as f32, cap as f32, r.button);
+            let half = ripple(1.0, cap as f32, r.button).0 + 2.0;
             quads.push(Quad {
                 rect: Rect::new(
                     (r.x - half) as i32,

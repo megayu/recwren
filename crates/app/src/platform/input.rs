@@ -12,6 +12,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
     Key {
@@ -21,7 +28,7 @@ pub enum Event {
     },
     /// Virtual-desktop physical pixels.
     Click {
-        right: bool,
+        button: Button,
         x: i32,
         y: i32,
         at: Instant,
@@ -78,15 +85,16 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
-        let right = match wparam.0 as u32 {
-            WM_LBUTTONDOWN => Some(false),
-            WM_RBUTTONDOWN => Some(true),
+        let button = match wparam.0 as u32 {
+            WM_LBUTTONDOWN => Some(Button::Left),
+            WM_RBUTTONDOWN => Some(Button::Right),
+            WM_MBUTTONDOWN => Some(Button::Middle),
             _ => None,
         };
-        if let Some(right) = right {
+        if let Some(button) = button {
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             push(Event::Click {
-                right,
+                button,
                 x: info.pt.x,
                 y: info.pt.y,
                 at: Instant::now(),

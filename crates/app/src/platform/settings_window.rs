@@ -33,6 +33,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use super::input::Button;
 use super::overlay::{self, Keys};
 use super::{output, overlay_options, tray};
 
@@ -361,7 +362,10 @@ fn build(lang: Lang) -> Vec<Spec> {
     b.group(t("鼠标", "Mouse"), [20, m, 444, 52]);
     b.check(ID_CLICKS, t("显示点击", "Show clicks"), [32, m + 22, 120, 20]);
     b.hint(
-        t("细圆圈，左键蓝色、右键橙色", "A subtle ring; blue left, orange right"),
+        t(
+            "细圆圈，左键蓝色、右键橙色、中键绿色",
+            "Blue left, orange right, green middle",
+        ),
         [160, m + 24, 296, 18],
     );
 
@@ -1565,12 +1569,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
 enum Demo {
     Down(u16),
     Up(u16),
-    Click(bool, f32, f32),
+    Click(Button, f32, f32),
 }
 
 /// A loop of typing and clicks like the mockup's, in milliseconds, and its length.
 fn demo() -> (Vec<(u64, Demo)>, u64) {
-    let mut script = vec![(300, Demo::Click(false, 0.3, 0.45))];
+    let mut script = vec![(300, Demo::Click(Button::Left, 0.3, 0.45))];
     let mut t = 800;
     for vk in b"HELLO" {
         script.push((t, Demo::Down(u16::from(*vk))));
@@ -1592,11 +1596,13 @@ fn demo() -> (Vec<(u64, Demo)>, u64) {
     t += 1600;
     script.extend([(t, Demo::Down(VK_RETURN.0)), (t + 80, Demo::Up(VK_RETURN.0))]);
     t += 700;
-    script.push((t, Demo::Click(true, 0.62, 0.4)));
+    script.push((t, Demo::Click(Button::Right, 0.62, 0.4)));
+    t += 500;
+    script.push((t, Demo::Click(Button::Middle, 0.4, 0.62)));
     t += 500;
     script.extend([
-        (t, Demo::Click(false, 0.5, 0.55)),
-        (t + 150, Demo::Click(false, 0.5, 0.55)),
+        (t, Demo::Click(Button::Left, 0.5, 0.55)),
+        (t + 150, Demo::Click(Button::Left, 0.5, 0.55)),
     ]);
     (script, t + 3500)
 }
@@ -1610,7 +1616,7 @@ struct Preview {
     keycaps: Keycaps,
     start: Instant,
     next: usize,
-    ripples: Vec<(u64, f32, f32, bool)>,
+    ripples: Vec<(u64, f32, f32, Button)>,
     script: Vec<(u64, Demo)>,
     length: u64,
 }
@@ -1651,7 +1657,7 @@ impl Preview {
             match *event {
                 Demo::Down(vk) => self.keycaps.input(Input::Down(vk), *at),
                 Demo::Up(vk) => self.keycaps.input(Input::Up(vk), *at),
-                Demo::Click(right, x, y) => self.ripples.push((*at, x, y, right)),
+                Demo::Click(button, x, y) => self.ripples.push((*at, x, y, button)),
             }
             self.next += 1;
         }
@@ -1712,9 +1718,9 @@ impl Preview {
                     target.FillRectangle(&area(0.1, top, 0.1 + length, top + 0.05), brush);
                 }
                 if options.clicks {
-                    for (at, x, y, right) in &self.ripples {
+                    for (at, x, y, button) in &self.ripples {
                         let progress = (now - at) as f32 / overlay::RIPPLE_MS as f32;
-                        let (radius, stroke, color, alpha) = overlay::ripple(progress, cap as f32, *right);
+                        let (radius, stroke, color, alpha) = overlay::ripple(progress, cap as f32, *button);
                         brush.SetColor(&overlay::rgba(color, alpha));
                         let ellipse = D2D1_ELLIPSE {
                             point: windows::Foundation::Numerics::Vector2 { x: w * x, y: h * y },
