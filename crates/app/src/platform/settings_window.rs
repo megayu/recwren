@@ -78,7 +78,7 @@ const ID_OPACITY_LABEL: i32 = 151;
 const ID_OPACITY: i32 = 152;
 const ID_OPACITY_VALUE: i32 = 153;
 const ID_MAX: i32 = 154;
-const ID_MAX_UPDOWN: i32 = 155;
+const ID_MAX_VALUE: i32 = 155;
 const ID_LINGER: i32 = 156;
 const ID_LINGER_VALUE: i32 = 157;
 const ID_CLICKS: i32 = 158;
@@ -337,24 +337,8 @@ fn build(lang: Lang) -> Vec<Spec> {
     b.trackbar(ID_OPACITY, [176, q + 208, 160, 26]);
     b.value(ID_OPACITY_VALUE, [340, q + 212, 60, 18]);
     b.key_label(t("最多显示：", "Max shown:"), [32, q + 242, 72, 18]);
-    b.add(
-        ID_MAX,
-        w!("EDIT"),
-        "",
-        ES_NUMBER as u32 | ES_RIGHT as u32 | WS_BORDER.0 | WS_TABSTOP.0 | WS_GROUP.0,
-        [106, q + 238, 44, 23],
-    );
-    b.add(
-        ID_MAX_UPDOWN,
-        UPDOWN_CLASSW,
-        "",
-        UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
-        [150, q + 238, 16, 23],
-    );
-    b.hint(
-        t("超出时最早的按键消失", "Oldest key drops out"),
-        [176, q + 242, 280, 18],
-    );
+    b.trackbar(ID_MAX, [100, q + 238, 200, 26]);
+    b.value(ID_MAX_VALUE, [304, q + 242, 60, 18]);
     b.key_label(t("停留时间：", "Display time:"), [32, q + 270, 72, 18]);
     b.trackbar(ID_LINGER, [100, q + 266, 200, 26]);
     b.value(ID_LINGER_VALUE, [304, q + 270, 60, 18]);
@@ -575,7 +559,7 @@ unsafe fn create() {
     unsafe {
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_UPDOWN_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_LINK_CLASS | ICC_STANDARD_CLASSES,
         });
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -701,7 +685,7 @@ unsafe fn init_controls(lang: Lang) {
         let tab = item(ID_TAB);
         for (i, name) in [
             t("录制", "Recording"),
-            t("按键与鼠标", "Keys && Mouse"),
+            t("按键与鼠标", "Keys and Mouse"),
             t("输出", "Output"),
         ]
         .iter()
@@ -733,13 +717,7 @@ unsafe fn init_controls(lang: Lang) {
         range(ID_OPACITY, OPACITY_RANGE);
         range(ID_LINGER, (LINGER_RANGE.0 / 500, LINGER_RANGE.1 / 500));
         send(item(ID_OPACITY), TBM_SETPAGESIZE, 0, 10);
-        send(
-            item(ID_MAX_UPDOWN),
-            UDM_SETRANGE32,
-            MAX_RANGE.0 as usize,
-            MAX_RANGE.1 as isize,
-        );
-        send(item(ID_MAX), EM_SETLIMITTEXT, 2, 0);
+        range(ID_MAX, MAX_RANGE);
         for i in 0..3 {
             let _ = SetWindowSubclass(item(ID_HOTKEY + i), Some(hotkey_box_proc), 1, i as usize);
         }
@@ -794,7 +772,6 @@ unsafe fn layout() {
             );
             send(*control, WM_SETFONT, font.0 as usize, 0);
         }
-        send(item(ID_MAX_UPDOWN), UDM_SETBUDDY, item(ID_MAX).0 as usize, 0);
         update_pane();
         if !old_font.is_invalid() {
             let _ = DeleteObject(old_font.into());
@@ -885,7 +862,7 @@ fn enable_controls(settings: &Settings) {
             ID_MARGIN_VALUE,
             ID_THEME,
             ID_MAX,
-            ID_MAX_UPDOWN,
+            ID_MAX_VALUE,
             ID_LINGER,
             ID_LINGER_VALUE,
         ]
@@ -955,12 +932,8 @@ fn load() {
     set_text(ID_LINGER_VALUE, &seconds(s.keys_linger_ms, lang));
     let theme = THEMES.iter().position(|t| *t == s.keys_theme).unwrap_or(0);
     send(item(ID_THEME), CB_SETCURSEL, theme, 0);
-    send(
-        item(ID_MAX_UPDOWN),
-        UDM_SETPOS32,
-        0,
-        s.keys_max.clamp(MAX_RANGE.0, MAX_RANGE.1) as isize,
-    );
+    position(ID_MAX, s.keys_max);
+    set_text(ID_MAX_VALUE, &s.keys_max.to_string());
     let dir = output::dir(&s).map(|d| d.display().to_string()).unwrap_or_default();
     set_text(ID_DIR, &dir);
     let factor = if s.fps == 60 { 1.6 } else { 1.0 };
@@ -1051,16 +1024,6 @@ fn on_command(window: HWND, id: i32, code: u32) {
                 change(|s| s.keys_theme = *theme);
             }
         }
-        ID_MAX if code == EN_CHANGE => {
-            let mut text = [0u16; 8];
-            let length = unsafe { GetWindowTextW(item(ID_MAX), &mut text) } as usize;
-            let value = String::from_utf16_lossy(&text[..length]).parse::<u32>();
-            if let Ok(value) = value
-                && (MAX_RANGE.0..=MAX_RANGE.1).contains(&value)
-            {
-                change(|s| s.keys_max = value);
-            }
-        }
         ID_BG | ID_FG if clicked => {
             let s = tray::settings();
             let current = if id == ID_BG { s.keys_bg } else { s.keys_fg };
@@ -1118,6 +1081,7 @@ fn on_scroll(control: HWND, code: u32) {
     match id {
         ID_MARGIN => apply(|s| s.keys_margin_pct = position, save),
         ID_OPACITY => apply(|s| s.keys_opacity = position, save),
+        ID_MAX => apply(|s| s.keys_max = position, save),
         ID_LINGER => apply(|s| s.keys_linger_ms = position * 500, save),
         _ => {}
     }
