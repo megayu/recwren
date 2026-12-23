@@ -12,6 +12,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Tag matches version
         shell: bash
         run: |
@@ -23,6 +25,23 @@ jobs:
       - name: Build
         shell: bash
         run: cargo xtask dist
+      - name: Notes
+        shell: bash
+        run: |
+          previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          range="${previous:+$previous..}$GITHUB_REF_NAME"
+          log=$(git log --format=%s "$range" | awk '/^revert: / { reverted[substr($0, 9)] = 1; next } { d = $0; sub(/^[a-z]+(\([a-z-]+\))?!?: /, "", d) } !(d in reverted)')
+          list() {
+            printf '%s\n' "$log" | grep -E "^$1(\([a-z-]+\))?!?: " | grep -v -E '^fix\((test|ci)\)' |
+              sed -E 's/^[a-z]+(\([a-z-]+\))?!?: /- /'
+          }
+          features=$(list feat || true)
+          fixes=$(list fix || true)
+          {
+            if [ -n "$features" ]; then printf '## Features\n\n%s\n\n' "$features"; fi
+            if [ -n "$fixes" ]; then printf '## Fixes\n\n%s\n' "$fixes"; fi
+          } > notes.md
+          cat notes.md
       - name: Publish
         shell: bash
         env:
@@ -30,4 +49,4 @@ jobs:
         run: |
           dir="target/dist/${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" "$dir/recwren.exe" "$dir/recwren.exe.sha256" \
-            --title "Recwren ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "Recwren ${GITHUB_REF_NAME#v}" --notes-file notes.md
