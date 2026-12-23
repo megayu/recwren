@@ -267,6 +267,26 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, &'static str, String)> {
     out
 }
 
+/// A new INI: every key, empty. Only `lang` is commented; it has no control in the settings window.
+pub fn template() -> String {
+    let mut out = String::new();
+    let mut current = "";
+    for (section, key, _) in entries(&Settings::default()) {
+        if section != current {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("[{section}]\n"));
+            current = section;
+        }
+        if (section, key) == ("ui", "lang") {
+            out.push_str("; auto = follow Windows, zh = Chinese, en = English; applies after a restart\n");
+        }
+        out.push_str(&format!("{key}=\n"));
+    }
+    out
+}
+
 /// `text` with every value of `s` written in, keeping comments and unknown keys.
 pub fn render(text: &str, s: &Settings) -> String {
     entries(s)

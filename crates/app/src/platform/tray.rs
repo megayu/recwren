@@ -77,7 +77,13 @@ pub fn run(config_file: Option<&str>) -> i32 {
             return exit::FAILURE;
         }
         let loaded = config::load(config_file);
-        let settings = loaded.settings;
+        let mut settings = loaded.settings;
+        if loaded.missing {
+            if let Some(dir) = output::default_dir() {
+                settings.dir = dir.display().to_string();
+            }
+            config::save(config_file, &settings);
+        }
         STATE.set(Some(State {
             lang: settings
                 .lang

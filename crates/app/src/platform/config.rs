@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use recwren_core::settings::{Settings, parse, render};
+use recwren_core::settings::{Settings, parse, render, template};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::core::HSTRING;
 
@@ -42,10 +42,11 @@ pub fn load(config: Option<&str>) -> Loaded {
 }
 
 /// Writes every setting through a temporary file and an atomic replace, keeping comments and unknown
-/// keys, unless a newer Recwren wrote the file. False when it cannot be written.
+/// keys, unless a newer Recwren wrote the file. A new file starts from the commented template. False
+/// when it cannot be written.
 pub fn save(config: Option<&str>, settings: &Settings) -> bool {
     let path = path(config);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| template());
     if parse(&text).newer_version {
         return false;
     }
